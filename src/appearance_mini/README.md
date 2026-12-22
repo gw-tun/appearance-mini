@@ -11,7 +11,8 @@ Use a CUDA host with the project's PyTorch/NVDEC runtime and the detector TorchS
 From the repository root, with the project environment active:
 
 ```sh
-python -m src.appearance_mini --config config.yaml --data-dir /path/to/appearance-mini-data
+python -m tools.migrate
+python -m src.main --config config.yaml --no-sources --data-dir /path/to/appearance-mini-data
 ```
 
 In a second terminal:

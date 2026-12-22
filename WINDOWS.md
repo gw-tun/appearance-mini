@@ -95,6 +95,28 @@ For an additional model check before starting, run:
 
 It checks both SigLIP 2 embedding towers on CUDA, independent of any ranking claims.
 
+## Direct migration and API commands
+
+If you prefer the same terminal workflow as Semantic VA, enter your dedicated Appearance Mini PostgreSQL URL privately once in PowerShell:
+
+```powershell
+$connection = Read-Host "Appearance Mini PostgreSQL URL" -AsSecureString
+$dsn = [System.Net.NetworkCredential]::new('', $connection).Password
+
+.\.venv\Scripts\python.exe -m tools.migrate --dsn $dsn
+.\.venv\Scripts\python.exe -m src.main --config config.yaml --no-sources --dsn $dsn
+```
+
+Use the URL for the dedicated Mini database (for example, the database named `appearance-mini`). The migration command provisions the named local database if needed, enables pgvector, creates the Mini schema and records applied migrations and their checksums. Repeating the command applies only pending SQL files. Use `--dry-run` to inspect pending migrations on an existing database.
+
+The API starts on port 8098, with recordings and crops managed under `data` by default. Mini does not start live sources automatically. Launch the browser interface in a second PowerShell window from the same project directory:
+
+```powershell
+npm run dev --prefix web
+```
+
+Open [Appearance Mini](http://127.0.0.1:3000/appearance-mini) in your Windows server's browser. Alternatively, use `run-windows.cmd` to start both services.
+
 ## Test your own recording
 
 1. Open **Ingestion** and choose an MP4 with visible objects supported by the configured detector. For on-demand testing, enter a camera name, recorded start and time zone.

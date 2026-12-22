@@ -48,7 +48,8 @@ Use a dedicated pgvector database. To create one with Docker Compose, set a priv
 export APPEARANCE_MINI_DB_PASSWORD="$(openssl rand -hex 24)"
 docker compose up -d --wait db
 export APPEARANCE_MINI_DSN="postgresql://postgres:${APPEARANCE_MINI_DB_PASSWORD}@127.0.0.1:55438/appearance_mini"
-python -m src.appearance_mini --config config.yaml --data-dir ./data
+python -m tools.migrate
+python -m src.main --config config.yaml --no-sources
 ```
 
 Use `--config config.local.yaml` for local overrides. In another terminal from the project root, run `npm run dev --prefix web`. Open [Appearance Mini](http://127.0.0.1:3000/appearance-mini). The web app proxies to the API on 127.0.0.1 port 8098. Keep both services on loopback. Stop them with Ctrl+C and stop the optional database with `docker compose stop db`.

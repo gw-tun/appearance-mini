@@ -154,7 +154,7 @@ def main():
         npm = ["cmd.exe", "/d", "/c", "npm.cmd"] if os.name == "nt" else ["npm"]
         subprocess.run([*npm, "run", "build", "--prefix", "web"], cwd=ROOT, env=env, check=True)
 
-        backend = start([sys.executable, "-m", "src.appearance_mini", "--config", str(config),
+        backend = start([sys.executable, "-m", "src.main", "--config", str(config), "--no-sources",
                          "--data-dir", str(data), "--port", str(args.api_port)], cwd=ROOT, env=env)
         processes.append(backend)
         wait_ready(api + "/capabilities", backend)

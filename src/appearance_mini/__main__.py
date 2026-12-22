@@ -19,16 +19,20 @@ from .search import IndexedSearch
 from .worker import Worker
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="config.yaml", help="Appearance Mini config with the detector path")
-    parser.add_argument("--data-dir", required=True, type=Path, help="Managed video and crop files for this local instance")
+    parser.add_argument("--data-dir", default=Path("data"), type=Path, help="Managed video and crop files for this local instance")
     parser.add_argument("--port", type=int, default=8098)
     parser.add_argument("--demo", action="store_true", help="Use the bundled labeled sample with CPU SigLIP 2")
-    args = parser.parse_args()
-    dsn = os.environ.get("APPEARANCE_MINI_DSN")
+    parser.add_argument("--dsn", default=os.environ.get("APPEARANCE_MINI_DSN"),
+                        help="Dedicated PostgreSQL connection string (or APPEARANCE_MINI_DSN).")
+    parser.add_argument("--no-sources", action="store_true",
+                        help="Compatible with Semantic VA. Mini does not autostart configured sources.")
+    args = parser.parse_args(argv)
+    dsn = args.dsn
     if not dsn:
-        parser.error("Set APPEARANCE_MINI_DSN to the dedicated PostgreSQL database.")
+        parser.error("Provide --dsn or set APPEARANCE_MINI_DSN to the dedicated PostgreSQL database.")
     cfg = load(args.config)
     directory = args.data_dir.resolve()
     if args.demo:

@@ -28,4 +28,6 @@ Native PostgreSQL provisioning was verified against two disposable pgvector-enab
 
 Supplied connection URLs were verified against a disposable local PostgreSQL instance using synthetic credentials. Both a direct privileged login and a limited login with administrator assistance created the requested hyphenated database, enabled pgvector, initialized the Mini tables and connected again without additional administrator setup.
 
+The direct CLI migration was verified on a disposable database named `appearance-mini`. It created the database and applied five migration files, then reported zero pending migrations on the second run. The regression tests checked dry-run behavior, preserved old recordings, and rejected modified migration checksums. The direct `src.main --no-sources` startup served its initialized recording library on the Mac CPU check. The database and portable regression suite passed 46 tests, with four fixture-dependent cases skipped.
+
 Full detection, tracking and real-footage browser acceptance remain pending on the target Windows server. Run the [Windows guide](../WINDOWS.md) and the included browser test there.
