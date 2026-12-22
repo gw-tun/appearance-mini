@@ -1,5 +1,6 @@
 """Launch the complete CUDA Appearance workflow with a local browser."""
 import argparse
+from getpass import getpass
 import os
 from pathlib import Path
 import shutil
@@ -102,8 +103,8 @@ def main():
     parser.add_argument("--api-port", type=port, default=8098)
     parser.add_argument("--web-port", type=port, default=3000)
     parser.add_argument("--db-port", type=port, default=55438, help="Port for the optional Docker database.")
-    parser.add_argument("--database", choices=("auto", "local", "docker"), default="auto",
-                        help="Use local PostgreSQL or the Docker database; auto also honors APPEARANCE_MINI_DSN.")
+    parser.add_argument("--database", choices=("auto", "local", "url", "docker"), default="auto",
+                        help="Use local PostgreSQL, a privately entered connection URL, or Docker. Auto honors APPEARANCE_MINI_DSN.")
     parser.add_argument("--postgres-port", type=port, help="Existing local PostgreSQL port (default 5432).")
     parser.add_argument("--postgres-user", help="Existing PostgreSQL administrator for first-time setup.")
     parser.add_argument("--no-browser", action="store_true")
@@ -128,6 +129,15 @@ def main():
         if mode == "local":
             env["APPEARANCE_MINI_DSN"] = local_postgres.bootstrap_local_postgres(
                 data, args.postgres_port, args.postgres_user)
+        elif mode in ("url", "external"):
+            if mode == "url":
+                # Keep supplied credentials out of command history and Git.
+                connection = getpass("Paste the PostgreSQL connection URL: ").strip().strip('"')
+                if not connection:
+                    raise RuntimeError("A PostgreSQL connection URL is required.")
+                env["APPEARANCE_MINI_DSN"] = connection
+            env["APPEARANCE_MINI_DSN"] = local_postgres.prepare_supplied_dsn(
+                env["APPEARANCE_MINI_DSN"], args.postgres_user)
         elif mode == "docker":
             compose = docker_command(env)
             password = private_password(data / "cuda-db-password")

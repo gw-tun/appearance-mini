@@ -26,4 +26,6 @@ A user-reported run on Windows with an NVIDIA GeForce RTX 4090 confirmed PyTorch
 
 Native PostgreSQL provisioning was verified against two disposable pgvector-enabled servers. The fresh server automatically received the dedicated database, limited application login, extension, schema and tables. A precreated empty database retained its original owner, and both instances reused their application login and preserved a recording on restart. The portable and database regression suite passed 40 tests, with two optional fixture-dependent cases skipped.
 
+Supplied connection URLs were verified against a disposable local PostgreSQL instance using synthetic credentials. Both a direct privileged login and a limited login with administrator assistance created the requested hyphenated database, enabled pgvector, initialized the Mini tables and connected again without additional administrator setup.
+
 Full detection, tracking and real-footage browser acceptance remain pending on the target Windows server. Run the [Windows guide](../WINDOWS.md) and the included browser test there.

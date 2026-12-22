@@ -52,7 +52,15 @@ The PostgreSQL server itself must already have the pgvector extension files inst
 
 If a local PostgreSQL listener is unavailable and Docker is already configured with a Linux container engine, the launcher can create a dedicated pgvector database on loopback port 55438. Choose Docker explicitly with `--database docker` if needed.
 
-If using another dedicated PostgreSQL/pgvector database, enter its connection string privately in the same PowerShell session:
+If you have an existing PostgreSQL connection URL for a specific database, run:
+
+```powershell
+.\run-windows.cmd --database url
+```
+
+Paste that URL into the masked prompt. The launcher keeps the exact database name and role, including names with hyphens. When the URL points to a local server, it creates the named database if needed, enables pgvector and initializes the tables. If the supplied login lacks setup privileges, a PostgreSQL administrator is prompted for the required initial setup. Neither the supplied URL nor the administrator password is written to the project.
+
+You can also provide a connection string privately in the same PowerShell session:
 
 ```powershell
 $databaseConnection = Read-Host "Appearance Mini database connection string" -AsSecureString

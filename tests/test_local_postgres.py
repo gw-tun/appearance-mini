@@ -1,9 +1,12 @@
 """Test local database provisioning without touching an existing application database."""
 import json
 import os
+import secrets
 from uuid import uuid4
 
 import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 import pytest
 
 from src.appearance_mini.database import Database
@@ -17,6 +20,7 @@ def test_local_database_selection_and_explicit_overrides(tmp_path, monkeypatch):
     assert run_cuda.database_mode("auto", {"APPEARANCE_MINI_DSN": "provided"}, tmp_path, None) == "external"
     assert run_cuda.database_mode("local", {"APPEARANCE_MINI_DSN": "provided"}, tmp_path, None) == "local"
     assert run_cuda.database_mode("docker", {}, tmp_path, None) == "docker"
+    assert run_cuda.database_mode("url", {}, tmp_path, None) == "url"
     monkeypatch.setattr(local_postgres, "reachable", lambda port: False)
     monkeypatch.setattr(run_cuda.shutil, "which", lambda _: "docker")
     assert run_cuda.database_mode("auto", {}, tmp_path, None) == "docker"
@@ -111,3 +115,53 @@ def test_missing_pgvector_stops_before_provisioning(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="pgvector is not installed"):
         local_postgres.bootstrap_local_postgres(tmp_path, 5432, "postgres")
     assert not (tmp_path / local_postgres.SETTINGS_FILE).exists()
+
+
+def test_provided_remote_dsn_is_not_auto_provisioned(monkeypatch):
+    def unexpected_connect(*_args, **_kwargs):
+        pytest.fail("Auto-provisioning must be limited to an explicitly named local database")
+
+    monkeypatch.setattr(local_postgres.psycopg, "connect", unexpected_connect)
+    dsn = "postgresql://app@example.invalid:5432/appearance-mini"
+    assert local_postgres.prepare_supplied_dsn(dsn) == dsn
+    assert local_postgres._local_dsn_details("postgresql://app@127.0.0.1:5432/appearance-mini") == (
+        "127.0.0.1", 5432, "appearance-mini", "app")
+
+
+@pytest.mark.parametrize("limited", [True, False])
+def test_supplied_url_creates_exact_database_and_tables(monkeypatch, limited):
+    port = os.environ.get("APPEARANCE_MINI_BOOTSTRAP_TEST_PORT")
+    password = os.environ.get("APPEARANCE_MINI_BOOTSTRAP_TEST_PASSWORD")
+    if not port or not password:
+        pytest.skip("Use a disposable PostgreSQL/pgvector server on loopback.")
+    port = int(port)
+    database_name = "appearance-mini" if limited else "appearance-mini-direct"
+    role = "mini_supplied_fixture" if limited else "postgres"
+    role_password = secrets.token_hex(24) if limited else password
+    admin = make_conninfo(host="127.0.0.1", port=port, user="postgres",
+                          password=password, dbname="postgres")
+    with psycopg.connect(admin, autocommit=True) as conn:
+        assert conn.execute("SELECT 1 FROM pg_database WHERE datname=%s", (database_name,)).fetchone() is None
+        if limited:
+            assert conn.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone() is None
+            conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOCREATEDB NOCREATEROLE NOSUPERUSER PASSWORD {}")
+                         .format(sql.Identifier(role), sql.Literal(role_password)))
+
+    monkeypatch.setenv("PGPASSWORD", password)
+    # Test a synthetic URL with a hyphenated database name, not a user credential.
+    dsn = f"postgresql://{role}:{role_password}@127.0.0.1:{port}/{database_name}"
+    assert local_postgres.prepare_supplied_dsn(dsn, "postgres") == dsn
+    with psycopg.connect(admin) as conn:
+        assert conn.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=%s",
+                            (database_name,)).fetchone()[0] == role
+
+    database = Database(dsn)
+    with database.own_instance():
+        with database.connect() as conn:
+            assert conn.execute("SELECT to_regclass('appearance_mini.track_appearance') IS NOT NULL AS initialized").fetchone()["initialized"]
+    database.connector.close()
+
+    def unexpected_admin(*_args, **_kwargs):
+        pytest.fail("An initialized supplied database should not prompt for administrator credentials")
+    monkeypatch.setattr(local_postgres, "_admin_connect", unexpected_admin)
+    assert local_postgres.prepare_supplied_dsn(dsn) == dsn

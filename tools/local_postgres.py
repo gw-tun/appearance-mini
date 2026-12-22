@@ -9,7 +9,7 @@ import socket
 
 import psycopg
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 HOST = "127.0.0.1"
 DATABASE = "appearance_mini"
@@ -88,13 +88,14 @@ def _vector_schema(conn):
     return bool(row)
 
 
-def _check_mini_owner(conn):
+def _check_mini_owner(conn, role=ROLE):
     row = conn.execute("""
         SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname='appearance_mini'
     """).fetchone()
-    if row and row[0] != ROLE:
+    if row and row[0] != role:
         raise RuntimeError("This database already has an Appearance Mini schema owned by another role. "
                            "Use its existing connection string via APPEARANCE_MINI_DSN; existing data was not changed.")
+    return bool(row)
 
 
 def _ready(settings: Settings):
@@ -114,11 +115,11 @@ def _ready(settings: Settings):
         return False
 
 
-def _admin_connect(port: int, user: str | None):
+def _admin_connect(port: int, user: str | None, *, host=HOST):
     username = user or os.environ.get("PGUSER")
     if not username:
         username = input("PostgreSQL administrator [postgres]: ").strip() or "postgres"
-    parameters = dict(host=HOST, port=port, user=username, dbname="postgres",
+    parameters = dict(host=host, port=port, user=username, dbname="postgres",
                       autocommit=True, connect_timeout=5)
     try:
         return psycopg.connect(**parameters), parameters
@@ -128,16 +129,16 @@ def _admin_connect(port: int, user: str | None):
         try:
             return psycopg.connect(**parameters), parameters
         except psycopg.OperationalError:
-            raise RuntimeError(f"Could not authenticate to local PostgreSQL at {HOST}:{port}. "
+            raise RuntimeError(f"Could not authenticate to local PostgreSQL at {host}:{port}. "
                                "Check the server, port, username and password.") from None
 
 
-def _connect_target(parameters):
+def _connect_target(parameters, database=DATABASE):
     try:
-        return psycopg.connect(**(parameters | {"dbname": DATABASE}))
+        return psycopg.connect(**(parameters | {"dbname": database}))
     except psycopg.OperationalError:
         # A password file can be scoped to the maintenance database.
-        target = parameters | {"dbname": DATABASE,
+        target = parameters | {"dbname": database,
                                "password": getpass(f"Password for PostgreSQL user {parameters['user']}: ")}
         return psycopg.connect(**target)
 
@@ -210,3 +211,109 @@ def bootstrap_local_postgres(data: Path, port: int | None = None, admin_user: st
         # Never dump a SQL statement or connection string containing credentials.
         detail = exc.diag.message_primary or type(exc).__name__
         raise RuntimeError(f"Local PostgreSQL setup failed: {detail}") from None
+
+
+def _require_vector_files(conn):
+    if conn.execute("SELECT 1 FROM pg_available_extensions WHERE name='vector'").fetchone() is None:
+        raise RuntimeError("pgvector is not installed on this local PostgreSQL server. "
+                           "Install pgvector for the server version, then run the launcher again.")
+
+
+def _ensure_vector(conn):
+    if not _vector_schema(conn):
+        _require_vector_files(conn)
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+    if not conn.execute("SELECT to_regtype('public.halfvec') IS NOT NULL").fetchone()[0]:
+        raise RuntimeError("The installed pgvector extension lacks the required halfvec type. Update pgvector.")
+
+
+def _local_dsn_details(dsn):
+    """Only auto-provision an explicitly named database at a loopback address."""
+    try:
+        values = conninfo_to_dict(dsn)
+    except psycopg.Error:
+        raise RuntimeError("The PostgreSQL connection string is invalid.") from None
+    loopbacks = {"127.0.0.1", "localhost", "::1"}
+    host = values.get("host")
+    if (host not in loopbacks or values.get("hostaddr", host) not in loopbacks
+            or values.get("service") or not values.get("dbname") or not values.get("user")):
+        return None
+    try:
+        port = int(values.get("port", os.environ.get("PGPORT", "5432")))
+    except ValueError:
+        raise RuntimeError("The PostgreSQL connection port is invalid.") from None
+    if not 1 <= port <= 65535:
+        raise RuntimeError("The PostgreSQL connection port is invalid.")
+    return host, port, values["dbname"], values["user"]
+
+
+def _check_supplied_target(dsn, role):
+    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as conn:
+        exists = _check_mini_owner(conn, role)
+        _ensure_vector(conn)
+        if not conn.execute("SELECT has_schema_privilege('public', 'USAGE')").fetchone()[0]:
+            raise psycopg.errors.InsufficientPrivilege("The database login needs access to the public schema.")
+        if not exists and not conn.execute("SELECT has_database_privilege(current_database(), 'CREATE')").fetchone()[0]:
+            raise psycopg.errors.InsufficientPrivilege("The database login needs permission to create its schema.")
+
+
+def _create_supplied_database(dsn, database):
+    # Connection failures do not expose a reliable SQLSTATE in libpq. Check
+    # the database catalog using the same login before attempting creation.
+    with psycopg.connect(dsn, dbname="postgres", autocommit=True, connect_timeout=5) as conn:
+        conn.execute("SELECT pg_advisory_lock(hashtext('appearance-mini-supplied-bootstrap'), 0)")
+        if conn.execute("SELECT 1 FROM pg_database WHERE datname=%s", (database,)).fetchone():
+            raise psycopg.errors.InsufficientPrivilege("The supplied login could not open the existing database.")
+        _require_vector_files(conn)
+        conn.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+        print(f"Created database {database}.", flush=True)
+
+
+def _admin_provision_supplied(host, port, database, role, admin_user):
+    print("The supplied PostgreSQL login needs a one-time administrator to finish database setup.", flush=True)
+    admin, parameters = _admin_connect(port, admin_user, host=host)
+    with admin:
+        admin.execute("SELECT pg_advisory_lock(hashtext('appearance-mini-supplied-bootstrap'), 0)")
+        _require_vector_files(admin)
+        if admin.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", (role,)).fetchone() is None:
+            raise RuntimeError("The database login in the connection string does not exist.")
+        if admin.execute("SELECT 1 FROM pg_database WHERE datname=%s", (database,)).fetchone() is None:
+            admin.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(database), sql.Identifier(role)))
+            print(f"Created database {database}.", flush=True)
+        else:
+            with _connect_target(parameters, database) as target:
+                _check_mini_owner(target, role)
+                _vector_schema(target)
+            admin.execute(sql.SQL("GRANT CONNECT, CREATE ON DATABASE {} TO {}").format(
+                sql.Identifier(database), sql.Identifier(role)))
+        with _connect_target(parameters, database) as target:
+            _ensure_vector(target)
+            target.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+
+
+def prepare_supplied_dsn(dsn, admin_user=None):
+    """Use an explicitly supplied local database, creating it if necessary."""
+    details = _local_dsn_details(dsn)
+    if details is None:
+        # Existing remote or service-based connection strings keep their
+        # normal behavior. Automatic database provisioning applies locally.
+        return dsn
+
+    host, port, database, role = details
+    try:
+        try:
+            try:
+                _check_supplied_target(dsn, role)
+            except psycopg.OperationalError:
+                _create_supplied_database(dsn, database)
+                _check_supplied_target(dsn, role)
+        except psycopg.errors.InsufficientPrivilege:
+            _admin_provision_supplied(host, port, database, role, admin_user)
+            _check_supplied_target(dsn, role)
+    except psycopg.OperationalError:
+        raise RuntimeError(f"Could not connect to local PostgreSQL at {host}:{port} "
+                           f"using the supplied login. Check its credentials and server.") from None
+    except psycopg.Error as exc:
+        raise RuntimeError(f"Local PostgreSQL setup failed: {exc.diag.message_primary or type(exc).__name__}") from None
+    print(f"PostgreSQL database {database} and pgvector are ready. The API will initialize its tables.", flush=True)
+    return dsn
