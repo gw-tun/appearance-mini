@@ -9,9 +9,38 @@ import sys
 import time
 import webbrowser
 
+from .check_cuda import SUCCESS_MESSAGE
 from .run_demo import ROOT, check_port, port, private_password, wait_ready
 
 PROJECT = "appearance-mini-cuda"
+
+
+def check_preflight_exit(returncode, completed, *, windows):
+    if completed and returncode == 0:
+        return
+    # The reported RTX 4090 probe decoded frames and ran the detector, then
+    # Windows raised FAST_FAIL (0xC0000409) during native process teardown.
+    # Only the disposable probe may continue on that exact exit status,
+    # and only after its explicit successful completion message.
+    if completed and windows and (returncode & 0xFFFFFFFF) == 0xC0000409:
+        print("Warning: CUDA preflight completed, but native Windows shutdown reported 0xC0000409. "
+              "Starting the application in a fresh process.", file=sys.stderr, flush=True)
+        return
+    raise RuntimeError(f"CUDA preflight did not complete successfully (exit status {returncode}). "
+                       "See the output above.")
+
+
+def run_preflight(config, env):
+    command = [sys.executable, "-u", "-m", "tools.check_cuda", "--config", str(config)]
+    completed = False
+    with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace") as process:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            if line.strip() == SUCCESS_MESSAGE:
+                completed = True
+        returncode = process.wait()
+    check_preflight_exit(returncode, completed, windows=os.name == "nt")
 
 
 def start(command, *, cwd, env):
@@ -75,8 +104,7 @@ def main():
     stop_db = False
 
     try:
-        subprocess.run([sys.executable, "-m", "tools.check_cuda", "--config", str(config)],
-                       cwd=ROOT, env=env, check=True)
+        run_preflight(config, env)
         npm = ["cmd.exe", "/d", "/c", "npm.cmd"] if os.name == "nt" else ["npm"]
         subprocess.run([*npm, "run", "build", "--prefix", "web"], cwd=ROOT, env=env, check=True)
 

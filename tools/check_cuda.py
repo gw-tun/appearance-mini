@@ -1,7 +1,9 @@
 """Check the actual CUDA decoder, detector and optionally the pinned SigLIP 2."""
 import argparse
+import gc
 from importlib.metadata import version
 import logging
+import os
 from pathlib import Path
 import sys
 from threading import Event
@@ -10,6 +12,7 @@ from src.config import StreamCfg, load
 from src.core.device import resolve
 
 ROOT = Path(__file__).resolve().parents[1]
+SUCCESS_MESSAGE = "CUDA preflight passed."
 
 
 def verify(config: Path, *, check_model: bool = False):
@@ -54,33 +57,43 @@ def verify(config: Path, *, check_model: bool = False):
                 probe_image = Image.fromarray(frame.cpu().numpy().transpose(1, 2, 0))
         frames += 1
 
-    decoder = StreamDecoder(StreamCfg(id="appearance-preflight", url=str(DEMO_FILE)), receive, stop_event=stop)
-    decoder.finite = True
-    decoder.recording_clock = "frame-pts-v1"
-    decoder.require_recording_pts = True
-    decoder.media_range = (0.0, 2.0)
-    decoder.run()
-    if decoder.failed or not frames:
-        raise RuntimeError(f"NVDEC failed to deliver a frame: {decoder.failure_reason or 'no frames decoded'}")
-    print(f"NVDEC and TorchScript forward pass OK ({frames} decoded frames).")
+    decoder = model = None
+    try:
+        decoder = StreamDecoder(StreamCfg(id="appearance-preflight", url=str(DEMO_FILE)), receive, stop_event=stop)
+        decoder.finite = True
+        decoder.recording_clock = "frame-pts-v1"
+        decoder.require_recording_pts = True
+        decoder.media_range = (0.0, 2.0)
+        decoder.run()
+        if decoder.failed or not frames:
+            raise RuntimeError(f"NVDEC failed to deliver a frame: {decoder.failure_reason or 'no frames decoded'}")
+        torch.cuda.synchronize()
+        print(f"NVDEC and TorchScript forward pass OK ({frames} decoded frames).")
 
-    if check_model:
-        from src.core.appearance import AppearanceEmbedder
-        from src.core.appearance_references import checked_vector
+        if check_model:
+            from src.core.appearance import AppearanceEmbedder
+            from src.core.appearance_references import checked_vector
 
-        del detector
-        torch.cuda.empty_cache()
-        model = AppearanceEmbedder(device="cuda", dtype="float16")
-        try:
+            # Release the detector and decoder before allocating the model.
+            decoder = detector = None
+            torch.cuda.empty_cache()
+            model = AppearanceEmbedder(device="cuda", dtype="float16")
             images = model.embed_images([probe_image]).cpu().numpy()
             texts = model.embed_texts(["a large white rabbit"]).cpu().numpy()
             checked_vector(images[0], model.dim)
             checked_vector(texts[0], model.dim)
             print(f"SigLIP 2: {model.model_id} ({model.dim} dimensions), image and text inference OK.")
-        finally:
+    finally:
+        # Finish device work while the CUDA context is still alive. The
+        # successful completion message must follow all probe cleanup.
+        torch.cuda.synchronize()
+        decoder = detector = None
+        if model is not None:
             model.close()
-            if probe_image:
-                probe_image.close()
+        if probe_image is not None:
+            probe_image.close()
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 def main():
@@ -94,9 +107,18 @@ def main():
     except Exception as exc:
         print(f"CUDA preflight failed: {exc}", file=sys.stderr)
         return 1
-    print("CUDA preflight passed.")
+    print(SUCCESS_MESSAGE, flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    status = main()
+    if status == 0 and os.name == "nt":
+        # This short-lived probe has no persistent state, and verify() has
+        # already synchronized and released its GPU objects. Avoid Python
+        # module finalization ordering across the native CUDA extensions.
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
+    raise SystemExit(status)

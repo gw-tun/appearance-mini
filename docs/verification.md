@@ -22,4 +22,6 @@ The small photo-score difference above 1 reflects the indexed half-precision inn
 - The Windows package indexes listed binary distributions for the pinned versions of PyTorch, torchvision, PyNvVideoCodec, PyAV, NumPy and psycopg for 64-bit Windows and Python 3.12.
 - The CUDA preflight correctly rejected the CPU-only Mac.
 
-Automatic NVDEC decoding, detection and tracking have not been acceptance-tested on the target Windows NVIDIA server. Run the [Windows guide](../WINDOWS.md) and the included browser test there with known real footage.
+A user-reported run on Windows with an NVIDIA GeForce RTX 4090 confirmed PyTorch 2.14.0+cu132, PyNvVideoCodec 2.2.2 and the CUDA 12.8 NVDEC runtime. The exported torchvision detector completed a CUDA forward pass and the probe decoded 48 frames successfully. Windows subsequently returned `0xC0000409` during process shutdown. The launcher isolates that probe and handles the observed post-completion shutdown status while retaining failed-check handling.
+
+Full detection, tracking and real-footage browser acceptance remain pending on the target Windows server. Run the [Windows guide](../WINDOWS.md) and the included browser test there.

@@ -53,6 +53,8 @@ Then run:
 
 The launcher checks CUDA, NVDEC and a real detector forward pass, builds the web app, starts both services and opens the [browser app](http://127.0.0.1:3000/appearance-mini) **on the Windows server**.
 
+If Windows reports exit status 3221226505 (`0xC0000409`) after the explicit CUDA preflight success message, the launcher may report a native shutdown warning. This exception is limited to the isolated completed probe. A failed or incomplete check still stops startup.
+
 Use the browser inside your Remote Desktop session. The API and browser app bind to the server's loopback address. They need no publicly exposed port.
 
 For a custom config or alternate local browser port:
