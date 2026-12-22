@@ -8,7 +8,7 @@ Use a 64-bit Windows installation with Python 3.12, Node.js 22 (with npm), an NV
 
 The pinned Windows NVDEC loader also uses `cudart64_12.dll` from a CUDA 12 runtime. It searches installed CUDA toolkit paths automatically. If the runtime is at a custom location, set `APPEARANCE_MINI_CUDA12_BIN` to the directory containing that DLL.
 
-The database must be PostgreSQL with pgvector and must be dedicated to Appearance Mini. The launcher can create one automatically if the server's Docker CLI reaches a running Linux container engine. If the server already has a separate pgvector database, provide its connection string instead. The project requires no access to the original Semantic VA checkout or its database.
+The database must be PostgreSQL with the pgvector server extension installed. The launcher can create a dedicated database and application login on an existing local PostgreSQL server, or provision a database through Docker. The project requires no access to the original Semantic VA checkout or its database.
 
 Extract the source bundle on your Windows server. For example, through a Remote Desktop session, open a PowerShell terminal in the extracted `appearance-mini` folder.
 
@@ -34,7 +34,23 @@ This uses a different detector artifact if the original Appearance detector was 
 
 ## Start the full CUDA application
 
-If Docker is already configured with a Linux container engine, the launcher creates a dedicated pgvector database on loopback port 55438. The generated password is saved locally under `data` and used on subsequent runs.
+When PostgreSQL is already installed and running on the Windows server, run:
+
+```powershell
+.\run-windows.cmd
+```
+
+The launcher detects the local PostgreSQL listener on port 5432 by default and asks for an existing PostgreSQL administrator on first setup. It creates the dedicated `appearance_mini` database, a limited application login, the pgvector extension, and the application schema and tables. Only the generated application login credentials are stored under `data/local-postgres.json`, which is ignored by Git. The administrator password is not saved. Subsequent runs reuse the saved application login.
+
+If your local PostgreSQL uses a different port, or you want to choose the native database even when `APPEARANCE_MINI_DSN` is set:
+
+```powershell
+.\run-windows.cmd --database local --postgres-port 5433
+```
+
+The PostgreSQL server itself must already have the pgvector extension files installed, including support for the `halfvec` type. The launcher enables the extension in the dedicated database; it does not install PostgreSQL binaries or system extensions.
+
+If a local PostgreSQL listener is unavailable and Docker is already configured with a Linux container engine, the launcher can create a dedicated pgvector database on loopback port 55438. Choose Docker explicitly with `--database docker` if needed.
 
 If using another dedicated PostgreSQL/pgvector database, enter its connection string privately in the same PowerShell session:
 
@@ -43,7 +59,7 @@ $databaseConnection = Read-Host "Appearance Mini database connection string" -As
 $env:APPEARANCE_MINI_DSN = [System.Net.NetworkCredential]::new('', $databaseConnection).Password
 ```
 
-If your Windows Server cannot run Linux containers, use this existing-database option with a database provisioned separately. The launcher does not install or change Windows virtualization features.
+Use the explicit connection string for an already initialized database or for a database on another server. The launcher does not install or change Windows virtualization features.
 
 Then run:
 

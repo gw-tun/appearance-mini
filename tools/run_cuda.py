@@ -9,6 +9,7 @@ import sys
 import time
 import webbrowser
 
+from . import local_postgres
 from .check_cuda import SUCCESS_MESSAGE
 from .run_demo import ROOT, check_port, port, private_password, wait_ready
 
@@ -80,13 +81,31 @@ def docker_command(env):
     return [docker, "compose", "-p", PROJECT]
 
 
+def database_mode(requested, env, data, postgres_port):
+    if requested != "auto":
+        return requested
+    if env.get("APPEARANCE_MINI_DSN"):
+        return "external"
+    if postgres_port is not None or (data / local_postgres.SETTINGS_FILE).exists():
+        return "local"
+    if local_postgres.reachable(local_postgres.local_port(data, None)):
+        return "local"
+    if shutil.which("docker"):
+        return "docker"
+    return "local"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
     parser.add_argument("--api-port", type=port, default=8098)
     parser.add_argument("--web-port", type=port, default=3000)
-    parser.add_argument("--db-port", type=port, default=55438)
+    parser.add_argument("--db-port", type=port, default=55438, help="Port for the optional Docker database.")
+    parser.add_argument("--database", choices=("auto", "local", "docker"), default="auto",
+                        help="Use local PostgreSQL or the Docker database; auto also honors APPEARANCE_MINI_DSN.")
+    parser.add_argument("--postgres-port", type=port, help="Existing local PostgreSQL port (default 5432).")
+    parser.add_argument("--postgres-user", help="Existing PostgreSQL administrator for first-time setup.")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     if len({args.api_port, args.web_port, args.db_port}) != 3:
@@ -105,10 +124,11 @@ def main():
 
     try:
         run_preflight(config, env)
-        npm = ["cmd.exe", "/d", "/c", "npm.cmd"] if os.name == "nt" else ["npm"]
-        subprocess.run([*npm, "run", "build", "--prefix", "web"], cwd=ROOT, env=env, check=True)
-
-        if not env.get("APPEARANCE_MINI_DSN"):
+        mode = database_mode(args.database, env, data, args.postgres_port)
+        if mode == "local":
+            env["APPEARANCE_MINI_DSN"] = local_postgres.bootstrap_local_postgres(
+                data, args.postgres_port, args.postgres_user)
+        elif mode == "docker":
             compose = docker_command(env)
             password = private_password(data / "cuda-db-password")
             env["APPEARANCE_MINI_DB_PASSWORD"] = password
@@ -120,6 +140,9 @@ def main():
                 check_port(args.db_port)
                 stop_db = True
             subprocess.run([*compose, "up", "-d", "--wait", "db"], cwd=ROOT, env=env, check=True)
+
+        npm = ["cmd.exe", "/d", "/c", "npm.cmd"] if os.name == "nt" else ["npm"]
+        subprocess.run([*npm, "run", "build", "--prefix", "web"], cwd=ROOT, env=env, check=True)
 
         backend = start([sys.executable, "-m", "src.appearance_mini", "--config", str(config),
                          "--data-dir", str(data), "--port", str(args.api_port)], cwd=ROOT, env=env)

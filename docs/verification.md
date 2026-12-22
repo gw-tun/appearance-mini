@@ -24,4 +24,6 @@ The small photo-score difference above 1 reflects the indexed half-precision inn
 
 A user-reported run on Windows with an NVIDIA GeForce RTX 4090 confirmed PyTorch 2.14.0+cu132, PyNvVideoCodec 2.2.2 and the CUDA 12.8 NVDEC runtime. The exported torchvision detector completed a CUDA forward pass and the probe decoded 48 frames successfully. Windows subsequently returned `0xC0000409` during process shutdown. The launcher isolates that probe and handles the observed post-completion shutdown status while retaining failed-check handling.
 
+Native PostgreSQL provisioning was verified against two disposable pgvector-enabled servers. The fresh server automatically received the dedicated database, limited application login, extension, schema and tables. A precreated empty database retained its original owner, and both instances reused their application login and preserved a recording on restart. The portable and database regression suite passed 40 tests, with two optional fixture-dependent cases skipped.
+
 Full detection, tracking and real-footage browser acceptance remain pending on the target Windows server. Run the [Windows guide](../WINDOWS.md) and the included browser test there.
