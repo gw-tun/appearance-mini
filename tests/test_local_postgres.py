@@ -165,3 +165,41 @@ def test_supplied_url_creates_exact_database_and_tables(monkeypatch, limited):
         pytest.fail("An initialized supplied database should not prompt for administrator credentials")
     monkeypatch.setattr(local_postgres, "_admin_connect", unexpected_admin)
     assert local_postgres.prepare_supplied_dsn(dsn) == dsn
+
+
+def test_supplied_login_never_prompts_without_explicit_admin(monkeypatch, capsys):
+    from tools import migrate
+
+    port = os.environ.get("APPEARANCE_MINI_BOOTSTRAP_TEST_PORT")
+    password = os.environ.get("APPEARANCE_MINI_BOOTSTRAP_TEST_PASSWORD")
+    if not port or not password:
+        pytest.skip("Use a disposable PostgreSQL/pgvector server on loopback.")
+    port = int(port)
+    dbname = "mini-permission-fixture"
+    role = "mini_permission_fixture"
+    role_password = secrets.token_hex(24)
+    admin = make_conninfo(host="127.0.0.1", port=port, user="postgres", password=password, dbname="postgres")
+    with psycopg.connect(admin, autocommit=True) as conn:
+        assert conn.execute("SELECT 1 FROM pg_database WHERE datname=%s", (dbname,)).fetchone() is None
+        conn.execute(sql.SQL("CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}")
+                     .format(sql.Identifier(role), sql.Literal(role_password)))
+        conn.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(dbname), sql.Identifier(role)))
+
+    def unexpected_admin(*_args, **_kwargs):
+        pytest.fail("A direct migration must use only the supplied login")
+
+    monkeypatch.setattr(local_postgres, "_admin_connect", unexpected_admin)
+    dsn = f"postgresql://{role}:{role_password}@127.0.0.1:{port}/{dbname}"
+    assert migrate.main(["--dsn", dsn]) == 1
+    error = capsys.readouterr().err
+    assert "login authenticated" in error
+    assert "CREATE EXTENSION IF NOT EXISTS vector" in error
+    assert dbname in error
+    assert role_password not in error
+
+    # Simulate the one-time action in pgAdmin.
+    with psycopg.connect(admin, dbname=dbname, autocommit=True) as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public")
+    assert migrate.main(["--dsn", dsn]) == 0
+    with psycopg.connect(dsn) as conn:
+        assert conn.execute("SELECT to_regclass('appearance_mini.track_appearance') IS NOT NULL").fetchone()[0]

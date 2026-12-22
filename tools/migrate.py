@@ -24,7 +24,7 @@ def main(argv=None):
                         help="Dedicated PostgreSQL connection string (or APPEARANCE_MINI_DSN).")
     parser.add_argument("--demo", action="store_true", help="Migrate the separate labeled-demo schema.")
     parser.add_argument("--dry-run", action="store_true", help="Inspect pending migrations without writing anything.")
-    parser.add_argument("--postgres-user", help="Local PostgreSQL administrator, if initial provisioning needs one.")
+    parser.add_argument("--postgres-user", help="Explicitly allow administrator-assisted setup if the supplied login lacks privileges.")
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("Provide --dsn or set APPEARANCE_MINI_DSN.")

@@ -307,7 +307,19 @@ def prepare_supplied_dsn(dsn, admin_user=None):
             except psycopg.OperationalError:
                 _create_supplied_database(dsn, database)
                 _check_supplied_target(dsn, role)
-        except psycopg.errors.InsufficientPrivilege:
+        except psycopg.errors.InsufficientPrivilege as exc:
+            if admin_user is None:
+                reason = exc.diag.message_primary or str(exc)
+                if 'create extension' in reason.lower() and 'vector' in reason.lower():
+                    guidance = (f'Connect as a PostgreSQL administrator to database "{database}" '
+                                'and run: CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public; ')
+                else:
+                    guidance = f'Ask a PostgreSQL administrator to prepare database "{database}" for role "{role}". '
+                raise RuntimeError(
+                    f"The supplied PostgreSQL login authenticated, but setup was denied: {reason}. "
+                    + guidance + "Then rerun with the same connection string. "
+                    "To explicitly request administrator-assisted setup, add --postgres-user postgres."
+                ) from None
             _admin_provision_supplied(host, port, database, role, admin_user)
             _check_supplied_target(dsn, role)
     except psycopg.OperationalError:

@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--database", choices=("auto", "local", "url", "docker"), default="auto",
                         help="Use local PostgreSQL, a privately entered connection URL, or Docker. Auto honors APPEARANCE_MINI_DSN.")
     parser.add_argument("--postgres-port", type=port, help="Existing local PostgreSQL port (default 5432).")
-    parser.add_argument("--postgres-user", help="Existing PostgreSQL administrator for first-time setup.")
+    parser.add_argument("--postgres-user", help="Explicitly allow administrator-assisted setup if the supplied login lacks privileges.")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     if len({args.api_port, args.web_port, args.db_port}) != 3:

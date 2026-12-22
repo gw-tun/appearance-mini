@@ -58,7 +58,7 @@ If you have an existing PostgreSQL connection URL for a specific database, run:
 .\run-windows.cmd --database url
 ```
 
-Paste that URL into the masked prompt. The launcher keeps the exact database name and role, including names with hyphens. When the URL points to a local server, it creates the named database if needed, enables pgvector and initializes the tables. If the supplied login lacks setup privileges, a PostgreSQL administrator is prompted for the required initial setup. Neither the supplied URL nor the administrator password is written to the project.
+Paste that URL into the masked prompt. The launcher keeps the exact database name and role, including names with hyphens. When the URL points to a local server, it creates the named database if needed, enables pgvector and initializes the tables. If the supplied login lacks setup privileges, the command reports the exact PostgreSQL permission error without requesting another login. To opt into administrator-assisted setup, add `--postgres-user postgres`. Neither the supplied URL nor the administrator password is written to the project.
 
 You can also provide a connection string privately in the same PowerShell session:
 
@@ -108,6 +108,14 @@ $dsn = [System.Net.NetworkCredential]::new('', $connection).Password
 ```
 
 Use the URL for the dedicated Mini database (for example, the database named `appearance-mini`). The migration command provisions the named local database if needed, enables pgvector, creates the Mini schema and records applied migrations and their checksums. Repeating the command applies only pending SQL files. Use `--dry-run` to inspect pending migrations on an existing database.
+
+The supplied connection string is the only login used by default. If PostgreSQL reports permission denied to create the `vector` extension, a PostgreSQL administrator must enable it once in the dedicated Mini database:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;
+```
+
+Then repeat the exact same migration command with your existing URL. Alternatively, explicitly opt into the administrator-assisted setup by adding `--postgres-user postgres` to the migration command.
 
 The API starts on port 8098, with recordings and crops managed under `data` by default. Mini does not start live sources automatically. Launch the browser interface in a second PowerShell window from the same project directory:
 
