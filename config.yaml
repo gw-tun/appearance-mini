@@ -1,0 +1,22 @@
+# Use cpu for query-only tests. Automatic tracking always requires CUDA.
+model:
+  device: cuda
+cv:
+  model_path: models/detector.pt
+  classes: [person, car, truck, bus, motorcycle, bicycle]
+  detect_fps: 2.0
+  input_size: 640
+  min_score: 0.35
+  track_max_age: 10
+  track_min_hits: 2
+  track_iou: 0.3
+clips:
+  window_seconds: 5.0
+  stride_seconds: 4.0
+index:
+  appearance_cache_ttl_seconds: 86400
+  appearance_cache_max_bytes: 1000000000
+web:
+  max_upload_bytes: 2147483648
+on_demand:
+  threshold: null

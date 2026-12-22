@@ -1,0 +1,125 @@
+"""Launch the complete CUDA Appearance workflow with a local browser."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import webbrowser
+
+from .run_demo import ROOT, check_port, port, private_password, wait_ready
+
+PROJECT = "appearance-mini-cuda"
+
+
+def start(command, *, cwd, env):
+    options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt" else {"start_new_session": True}
+    return subprocess.Popen(command, cwd=cwd, env=env, **options)
+
+
+def stop(process):
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        except OSError:
+            process.terminate()
+    else:
+        os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        # This group belongs solely to the launcher.
+        if os.name == "nt":
+            subprocess.run(["taskkill.exe", "/PID", str(process.pid), "/T", "/F"], check=False)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def docker_command(env):
+    docker = shutil.which("docker")
+    if docker is None:
+        raise RuntimeError("A dedicated pgvector database is required. Set APPEARANCE_MINI_DSN or start a Docker CLI with a Linux container engine.")
+    engine = subprocess.run([docker, "info", "--format", "{{.OSType}}"], cwd=ROOT, env=env,
+                            capture_output=True, text=True)
+    if engine.returncode or engine.stdout.strip() != "linux":
+        raise RuntimeError("The built-in database needs a running Linux container engine. Use a dedicated PostgreSQL/pgvector database with APPEARANCE_MINI_DSN if the server cannot run Linux containers.")
+    return [docker, "compose", "-p", PROJECT]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=ROOT / "config.yaml")
+    parser.add_argument("--data-dir", type=Path, default=ROOT / "data")
+    parser.add_argument("--api-port", type=port, default=8098)
+    parser.add_argument("--web-port", type=port, default=3000)
+    parser.add_argument("--db-port", type=port, default=55438)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    if len({args.api_port, args.web_port, args.db_port}) != 3:
+        parser.error("Choose distinct API, browser and database ports.")
+    check_port(args.api_port)
+    check_port(args.web_port)
+    config = args.config.resolve()
+    data = args.data_dir.resolve()
+    env = {**os.environ, "NEXT_TELEMETRY_DISABLED": "1"}
+    api = f"http://127.0.0.1:{args.api_port}"
+    page = f"http://127.0.0.1:{args.web_port}/appearance-mini"
+    env["APPEARANCE_MINI_API"] = api
+    processes = []
+    compose = None
+    stop_db = False
+
+    try:
+        subprocess.run([sys.executable, "-m", "tools.check_cuda", "--config", str(config)],
+                       cwd=ROOT, env=env, check=True)
+        npm = ["cmd.exe", "/d", "/c", "npm.cmd"] if os.name == "nt" else ["npm"]
+        subprocess.run([*npm, "run", "build", "--prefix", "web"], cwd=ROOT, env=env, check=True)
+
+        if not env.get("APPEARANCE_MINI_DSN"):
+            compose = docker_command(env)
+            password = private_password(data / "cuda-db-password")
+            env["APPEARANCE_MINI_DB_PASSWORD"] = password
+            env["APPEARANCE_MINI_DB_PORT"] = str(args.db_port)
+            env["APPEARANCE_MINI_DSN"] = f"postgresql://postgres:{password}@127.0.0.1:{args.db_port}/appearance_mini"
+            running = subprocess.run([*compose, "ps", "--status", "running", "--quiet", "db"],
+                                     cwd=ROOT, env=env, check=True, capture_output=True, text=True)
+            if not running.stdout.strip():
+                check_port(args.db_port)
+                stop_db = True
+            subprocess.run([*compose, "up", "-d", "--wait", "db"], cwd=ROOT, env=env, check=True)
+
+        backend = start([sys.executable, "-m", "src.appearance_mini", "--config", str(config),
+                         "--data-dir", str(data), "--port", str(args.api_port)], cwd=ROOT, env=env)
+        processes.append(backend)
+        wait_ready(api + "/capabilities", backend)
+        frontend = start(["node", str(ROOT / "web/node_modules/next/dist/bin/next"), "start",
+                          "--hostname", "127.0.0.1", "--port", str(args.web_port)], cwd=ROOT / "web", env=env)
+        processes.append(frontend)
+        wait_ready(page, frontend)
+        print(f"Appearance Mini CUDA workflow ready at {page}", flush=True)
+        print("Import an MP4, wait for detection, tracking and embeddings, then search. Press Ctrl+C here to stop.", flush=True)
+        if not args.no_browser:
+            webbrowser.open(page)
+        while all(process.poll() is None for process in processes):
+            time.sleep(0.5)
+        raise RuntimeError("An Appearance Mini service stopped.")
+    except KeyboardInterrupt:
+        print("\nStopping Appearance Mini.", flush=True)
+    finally:
+        for process in reversed(processes):
+            stop(process)
+        if stop_db:
+            subprocess.run([*compose, "stop", "db"], cwd=ROOT, env=env, check=False)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.CalledProcessError) as exc:
+        print(f"Could not start the CUDA workflow: {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc

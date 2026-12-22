@@ -1,0 +1,19 @@
+@import "tailwindcss";
+
+@theme {
+  --color-border: var(--color-neutral-200);
+  --color-default: var(--color-neutral-100);
+  --color-surface: white;
+  --color-field: white;
+  --color-muted: var(--color-neutral-600);
+}
+
+button:enabled, input[type="file"]::file-selector-button {
+  cursor: pointer;
+}
+input[type="file"]::file-selector-button {
+  margin-inline-end: .75rem;
+  padding: .375rem .75rem;
+  background-color: var(--color-default);
+  border-radius: .375rem;
+}
