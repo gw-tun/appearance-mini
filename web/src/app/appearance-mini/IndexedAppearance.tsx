@@ -3,9 +3,11 @@
 import { useEffect, useState } from "react";
 import { ImageUploadControls, useImageReferenceUpload } from "@/components/AppearanceInput";
 import {
-  button, field, mediaTime, message, miniApi, panel, post, primary, timestamp,
+  button, field, message, miniApi, panel, post, primary, timestamp,
   request, type Clock, type DemoInfo, type Hit, type Point, type Query, type Recording, type Results,
 } from "./miniClient";
+
+import { IndexedMapPreview, IndexedResultCard } from "./IndexedResultCard";
 
 const photos = `${miniApi}/search/appearance-images`;
 const pageSize = 20;
@@ -43,7 +45,7 @@ export function IndexedAppearance({ initial, recordings, available, demo }: {
   const [points, setPoints] = useState<Point[]>([]);
   const [inspect, setInspect] = useState<Hit>();
   const [highlight, setHighlight] = useState<number>();
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(!!initial);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -74,11 +76,22 @@ export function IndexedAppearance({ initial, recordings, available, demo }: {
     return () => controller.abort();
   }, [query, view]);
 
+  useEffect(() => {
+    if (highlight === undefined || !result) return;
+    const card = document.getElementById(`indexed-clip-${highlight}`);
+    card?.focus({ preventScroll: true });
+    card?.scrollIntoView({ block: "nearest" });
+  }, [highlight, result]);
+
+  function closePreview() {
+    setInspect(undefined);
+    setHighlight(undefined);
+  }
+
   function clearView() {
     setError("");
     setBusy(true);
-    setInspect(undefined);
-    setHighlight(undefined);
+    closePreview();
     setResult(undefined);
     setPoints([]);
   }
@@ -117,11 +130,7 @@ export function IndexedAppearance({ initial, recordings, available, demo }: {
       clearView();
       setView("Results");
       setQuery({ ...query, offset: target.offset });
-      setInspect(hit);
       setHighlight(target.id);
-      requestAnimationFrame(() => {
-        document.getElementById("mini-results")?.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
     } catch (cause) {
       setError(message(cause));
     }
@@ -141,8 +150,9 @@ export function IndexedAppearance({ initial, recordings, available, demo }: {
   }
 
   const offset = query?.offset ?? 0;
+  const selectedId = highlight ?? inspect?.id;
   const hasInput = mode === "text" ? text.some(value => value.trim()) : !!photo;
-  return <div className="grid gap-5 lg:grid-cols-[320px_1fr]">
+  return <div className="grid gap-5 lg:grid-cols-[18rem_minmax(0,1fr)]">
     <form className={`${panel} h-fit space-y-4`} onSubmit={event => {
       event.preventDefault();
       if (hasInput && !blocked && available) search();
@@ -206,60 +216,72 @@ export function IndexedAppearance({ initial, recordings, available, demo }: {
       <button className={primary} disabled={!available || blocked || !hasInput}>Search</button>
       {!available && <p className="text-xs text-muted">Appearance search needs an available encoder and indexed object crops.</p>}
     </form>
-    <section id="mini-results" className={`${panel} space-y-4`}>
-      <div role="group" aria-label="Result view" className="flex flex-wrap gap-2">
+    <section id="mini-results" aria-label="Appearance search results" aria-busy={busy}
+      className="@container min-w-0 space-y-4">
+      <div role="group" aria-label="Result view" className="flex flex-wrap gap-1 border-b border-border pb-3">
         {(["Results", "Timeline", "Vector map"] as const).map(label =>
           <button type="button" key={label} aria-pressed={label === view} disabled={!query}
-            className={label === view ? primary : button} onClick={() => {
+            className={`rounded-lg px-3 py-1.5 text-sm font-medium transition-colors disabled:opacity-45 ${
+              label === view ? "bg-neutral-900 text-white" : "text-muted hover:bg-neutral-200"
+            }`}
+            onClick={() => {
               if (label === view || !query) return;
               clearView();
               setQuery({ ...query, offset: 0 });
               setView(label);
             }}>{label}</button>)}
       </div>
-      {error && <p role="alert" className="rounded-lg border border-border p-3 text-sm text-red-500">{error}</p>}
-      {busy && <p role="status" className="text-sm text-muted">Searching Appearance…</p>}
-      {!query && <p className="text-sm text-muted">Enter a description or upload a photo to search indexed clips.</p>}
+      {error && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+      {busy && <div role="status" className={`${panel} flex items-center gap-3 text-sm text-muted`}>
+        <span aria-hidden="true" className="size-4 rounded-full border-2 border-neutral-300 border-t-emerald-700 motion-safe:animate-spin" />
+        Searching Appearance…
+      </div>}
+      {!query && <p className={`${panel} text-sm text-muted`}>Enter a description or upload a photo to search indexed clips.</p>}
       {result && view !== "Vector map" && <>
-        <p className="text-xs text-muted">{result.approximate ? "Approximate ranking" : "Exact ranking"} · {result.coverage.embedded} of {result.coverage.tracked} tracks embedded</p>
-        {!result.hits.length && <p className="text-sm text-muted">No matching clips in this scope.</p>}
-        {view === "Timeline" && query && <AppearanceTimeline hits={result.hits} clock={query.clock} onInspect={setInspect} />}
-        <ol className="space-y-2">
-          {result.hits.map((hit, index) => <li key={hit.id} className={`rounded-lg border p-3 ${highlight === hit.id ? "border-emerald-600" : "border-border"}`}>
-            <button type="button" className="flex w-full flex-wrap items-center justify-between gap-2 text-left"
-              onClick={() => setInspect(hit)} aria-label={`Inspect ${hit.object_class} match ${offset + index + 1}`}>
-              <span><span className="block text-sm font-semibold capitalize">{hit.object_class} · {hit.name}</span>
-                <span className="text-xs text-muted">
-                  {view === "Timeline" ? timestamp(query?.clock === "capture" ? hit.legacy_capture_at :
-                    query?.clock === "ingest" ? hit.indexed_at : hit.recorded_at, query?.clock === "capture") :
-                    timestamp(hit.recorded_at ?? hit.legacy_capture_at, !hit.recorded_at)}
-                  {" · "}{mediaTime(hit.media_start)}–{mediaTime(hit.media_end)}
-                </span>
-              </span>
-              <span className="tabular-nums font-mono text-sm">{hit.score.toFixed(3)}</span>
-            </button>
-            {!!hit.folded_ids?.length && <p className="mt-1 text-xs text-muted">{hit.folded_ids.length} overlapping clips</p>}
-          </li>)}
-        </ol>
-        {(offset > 0 || result.more) && <div className="flex gap-2">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+          <h2 className="font-semibold">
+            {result.hits.length === 0 ? "0 matches" :
+              view === "Timeline" ? `${result.hits.length} matching ${result.hits.length === 1 ? "clip" : "clips"}` :
+              result.hits.length === 1 ? `Match ${offset + 1}` : `Matches ${offset + 1}–${offset + result.hits.length}`}
+          </h2>
+          <p className="text-xs text-muted">
+            {result.approximate ? "Approximate ranking" : "Exact ranking"} · {result.coverage.embedded} of {result.coverage.tracked} tracks embedded
+          </p>
+        </div>
+        {!result.hits.length && <p className={`${panel} text-sm text-muted`}>No matching clips in this scope.</p>}
+        {view === "Timeline" && query && <AppearanceTimeline hits={result.hits} clock={query.clock}
+          selectedId={selectedId} onInspect={hit => setHighlight(hit.id)} />}
+        {!!result.hits.length && <ol start={offset + 1}
+          className="grid items-start gap-3 @min-[32rem]:grid-cols-2 @min-[49rem]:grid-cols-3">
+          {result.hits.map((hit, index) => <IndexedResultCard key={`${hit.id}-${hit.track_key}`}
+            hit={hit} position={offset + index + 1} clock={view === "Timeline" ? query?.clock : undefined}
+            selected={selectedId === hit.id} demo={!!demo} close={closePreview} open={() => {
+              setHighlight(undefined);
+              setInspect(hit);
+            }} />)}
+        </ol>}
+        {(offset > 0 || result.more) && <nav aria-label="Result pages" className="flex gap-2 border-t border-border pt-3">
           <button className={button} type="button" disabled={!offset} onClick={() => {
             clearView(); setQuery(query && { ...query, offset: Math.max(0, offset - pageSize) });
           }}>Previous</button>
           <button className={button} type="button" disabled={!result.more} onClick={() => {
             clearView(); setQuery(query && { ...query, offset: offset + pageSize });
           }}>Next</button>
-        </div>}
+        </nav>}
       </>}
-      {view === "Vector map" && !busy && !error && <AppearanceMap points={points} onInspect={setInspect} />}
-      {inspect && <IndexedEvidence key={`${inspect.id}-${inspect.track_key}`} hit={inspect}
-        close={() => setInspect(undefined)} seek={view === "Vector map" ? () => void seek(inspect) : undefined} demo={!!demo} />}
+      {view === "Vector map" && !busy && !error && <>
+        <AppearanceMap points={points} selected={inspect} onInspect={setInspect} />
+        {inspect && <IndexedMapPreview key={`${inspect.id}-${inspect.track_key}`} hit={inspect}
+          close={closePreview} seek={() => void seek(inspect)} demo={!!demo} />}
+      </>}
     </section>
   </div>;
 }
 
-function AppearanceTimeline({ hits, clock, onInspect }: {
+function AppearanceTimeline({ hits, clock, selectedId, onInspect }: {
   hits: Hit[];
   clock: Clock;
+  selectedId?: number;
   onInspect: (hit: Hit) => void;
 }) {
   const entries = hits.flatMap(hit => {
@@ -274,18 +296,18 @@ function AppearanceTimeline({ hits, clock, onInspect }: {
   const lastAt = Math.max(...entries.map(({ at, hit }) => at + 1000 * (hit.media_end - hit.media_start)));
   const span = Math.max(lastAt - firstAt, 1000);
   const cameras = [...new Set(entries.map(({ hit }) => hit.camera_key))];
-  return <div className="space-y-2 rounded-lg border border-border p-3" aria-label="Match timeline">
+  return <div className="space-y-2 rounded-lg border border-border bg-surface p-3" aria-label="Match timeline">
     <div className="flex justify-between gap-2 text-xs text-muted">
       <time>{timestamp(entries[0].value, clock === "capture")}</time>
       <time>{timestamp(entries[entries.length - 1].value, clock === "capture")}</time>
     </div>
     {cameras.map(camera => <div key={camera} className="grid grid-cols-[6rem_1fr] items-center gap-2">
       <span className="truncate text-xs" title={camera}>{camera}</span>
-      <div className="relative h-8 overflow-hidden rounded bg-field">
+      <div className="relative h-8 overflow-hidden rounded bg-default">
         {entries.filter(({ hit }) => hit.camera_key === camera).map(({ hit, at }) => <button
           key={hit.id} type="button" title={`${hit.object_class} · ${hit.score.toFixed(3)}`}
-          aria-label={`Preview timeline clip ${hit.id}`}
-          className="absolute inset-y-1 min-w-2 rounded bg-emerald-700 hover:bg-emerald-600 focus:z-10 focus:ring-2 focus:ring-emerald-600"
+          aria-label={`Preview timeline clip ${hit.id}`} aria-pressed={selectedId === hit.id}
+          className="absolute inset-y-1 min-w-2 rounded bg-emerald-700 hover:bg-emerald-600 focus:z-10 focus:ring-2 focus:ring-emerald-600 aria-pressed:bg-neutral-900"
           style={{ left: `${100 * (at - firstAt) / span}%`,
             width: `${100 * 1000 * (hit.media_end - hit.media_start) / span}%` }}
           onClick={() => onInspect(hit)} />)}
@@ -294,7 +316,9 @@ function AppearanceTimeline({ hits, clock, onInspect }: {
   </div>;
 }
 
-function AppearanceMap({ points, onInspect }: { points: Point[]; onInspect: (point: Point) => void }) {
+function AppearanceMap({ points, selected, onInspect }: {
+  points: Point[]; selected?: Hit; onInspect: (point: Point) => void;
+}) {
   if (!points.length) return <p className="text-sm text-muted">No embedded objects in this scope.</p>;
   const extent = (keys: number[]) => [Math.min(...keys), Math.max(...keys)] as const;
   const x = extent(points.map(point => point.x));
@@ -305,32 +329,11 @@ function AppearanceMap({ points, onInspect }: { points: Point[]; onInspect: (poi
     <div className="relative h-64 overflow-hidden rounded-lg border border-border bg-field" aria-label="Appearance projection">
       {points.map((point, index) => <button key={`${point.run_id}-${point.track_key}`} type="button"
         aria-label={`Inspect ${point.object_class} point ${index + 1}`}
+        aria-pressed={point.id === selected?.id && point.track_key === selected.track_key}
         title={`${point.object_class} · ${point.score.toFixed(3)}`}
         style={{ left: `${percent(point.x, x)}%`, top: `${100 - percent(point.y, y)}%` }}
-        className="absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-emerald-700 focus:z-10 focus:ring-2 focus:ring-emerald-600"
+        className="absolute size-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-white bg-emerald-700 focus:z-10 focus:ring-2 focus:ring-emerald-600 aria-pressed:z-10 aria-pressed:bg-neutral-900 aria-pressed:ring-2 aria-pressed:ring-emerald-700"
         onClick={() => onInspect(point)} />)}
     </div>
   </div>;
-}
-
-function IndexedEvidence({ hit, close, seek, demo }: { hit: Hit; close: () => void; seek?: () => void; demo: boolean }) {
-  const [missing, setMissing] = useState(false);
-  return <article className="space-y-3 rounded-lg border border-border bg-field p-4">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-semibold capitalize">{hit.object_class} · {hit.camera_key}</h3>
-      <div className="flex gap-2">{seek && <button type="button" className={button} onClick={seek}>Seek in results</button>}
-        <button className={button} type="button" onClick={close}>Close preview</button></div>
-    </div>
-    <p className="text-xs text-muted">Source offset {mediaTime(hit.media_start)} · Similarity {hit.score.toFixed(3)}</p>
-    {demo && !missing && <a className="inline-block text-sm underline" download="appearance-crop.jpg"
-      href={`${miniApi}/clips/${hit.id}/tracks/${hit.track_key}/crop`}>Download crop for photo search</a>}
-    <div className="grid gap-3 sm:grid-cols-[1fr_3fr]">
-      {missing ? <p role="status" className="text-sm text-muted">Crop evidence is unavailable.</p> :
-        // eslint-disable-next-line @next/next/no-img-element
-        <img className="max-h-52 rounded object-contain" src={`${miniApi}/clips/${hit.id}/tracks/${hit.track_key}/crop`}
-          alt="Stored object crop" onError={() => setMissing(true)} />}
-      <video className="w-full rounded bg-black" controls playsInline preload="metadata"
-        aria-label="Source recording preview" src={`${miniApi}/clips/${hit.id}/recording`} />
-    </div>
-  </article>;
 }

@@ -56,8 +56,13 @@ def test_demo_browser_text_photo_timeline_map_and_on_demand(tmp_path):
             text = response_for(page, "/search", lambda: page.get_by_role("button", name="Search", exact=True).click())
             hit = text["hits"][0]
             assert hit["object_class"] == "rabbit" and hit["media_seconds"] == pytest.approx(10.5)
-            page.get_by_role("button", name="Inspect rabbit match 1").click()
-            page.get_by_label("Source recording preview").wait_for()
+            card = page.locator(f"#indexed-clip-{hit['id']}")
+            opener = card.get_by_role("button", name="Inspect rabbit match 1")
+            playwright.expect(card.get_by_role("heading")).to_contain_text("#1")
+            playwright.expect(card.get_by_text(f"Similarity {hit['score']:.4f}", exact=True)).to_be_visible()
+            opener.click()
+            playwright.expect(card.get_by_label("Source recording preview")).to_be_visible()
+            playwright.expect(card.get_by_text("Source offset 0:10")).to_be_visible()
             text_video = page.request.get(url + f"/api/appearance-mini/clips/{hit['id']}/recording")
             assert text_video.ok and float(text_video.headers["x-media-start"]) == pytest.approx(10.0), text_video.status
             play_preview(page, "Source recording preview")
@@ -67,6 +72,9 @@ def test_demo_browser_text_photo_timeline_map_and_on_demand(tmp_path):
             reference = tmp_path / "rabbit.jpg"
             event.value.save_as(reference)
             assert reference.stat().st_size > 0
+            card.get_by_role("button", name="Close preview").click()
+            playwright.expect(opener).to_be_focused()
+            playwright.expect(card.get_by_label("Source recording preview")).to_have_count(0)
             page.get_by_role("button", name="Match a photo").click()
             page.get_by_label("Appearance image").set_input_files(reference)
             page.get_by_alt_text("Appearance reference").wait_for()
@@ -81,9 +89,15 @@ def test_demo_browser_text_photo_timeline_map_and_on_demand(tmp_path):
             page.get_by_role("button", name="Timeline", exact=True).click()
             page.get_by_label("Match timeline").wait_for()
             page.get_by_role("button", name="Vector map", exact=True).click()
-            page.locator('button[aria-label^="Inspect"][aria-label*="point"]').first.click()
-            page.get_by_role("button", name="Seek in results").click()
+            point = page.locator('button[aria-label^="Inspect"][aria-label*="point"]').first
+            with page.expect_response(lambda response: "/search/seek/" in response.url) as event:
+                point.click()
+                page.get_by_role("button", name="Seek in results").click()
+            assert event.value.ok
             page.get_by_role("button", name="Results", pressed=True, exact=True).wait_for()
+            sought = page.locator(f"#indexed-clip-{event.value.json()['id']}")
+            playwright.expect(sought).to_be_focused()
+            playwright.expect(sought.get_by_label("Source recording preview")).to_be_visible()
 
             page.get_by_role("button", name="On-demand search").click()
             page.get_by_role("button", name="Use sample interval and query").click()
