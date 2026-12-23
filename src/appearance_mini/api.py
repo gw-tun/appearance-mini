@@ -23,7 +23,7 @@ class StagedRecording(BaseModel):
 
 
 class ImportRequest(BaseModel):
-    inputs: list[StagedRecording] = Field(min_length=1, max_length=1)
+    inputs: list[StagedRecording] = Field(min_length=1)
 
 
 class SearchJobRequest(BaseModel):
@@ -100,9 +100,11 @@ def create_app(database, library, indexed, on_demand, worker, signature, preview
 
     @app.post("/ingestion/runs", status_code=202)
     def start_import(body: ImportRequest):
-        result = library.start(body.inputs[0].upload_id, signature)
+        inputs = [recording.upload_id for recording in body.inputs]
+        runs = library.start_many(inputs, signature)
         worker.wake()
-        return result
+        # Keep the existing response for single-file clients.
+        return runs[0] if len(inputs) == 1 else {"runs": runs}
 
     @app.post("/ingestion/runs/{run_id}/stop", status_code=202)
     def stop_import(run_id: UUID):

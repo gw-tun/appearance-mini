@@ -127,8 +127,8 @@ Open [Appearance Mini](http://127.0.0.1:3000/appearance-mini) in your Windows se
 
 ## Test your own recording
 
-1. Open **Ingestion** and choose an MP4 with visible objects supported by the configured detector. For on-demand testing, enter a camera name, recorded start and time zone.
-2. Stage the recording, start ingestion and wait for **Completed**.
+1. Open **Ingestion** and select one or more MP4 files with visible objects supported by the configured detector. For on-demand testing, enter a camera name, time zone and each file's recorded start.
+2. Stage the recordings, then click **Start ingestion** to queue all staged files. The worker processes one file at a time in selection order. The library shows progress and completion for each recording.
 3. Open **Indexed search**, choose the recording and describe the target's appearance. Open a matching crop to inspect its recording preview.
 4. Save the crop and use **Match a photo** to search with that image. Inspect Timeline and Vector map. On-demand search also supports camera and recorded-time scope.
 

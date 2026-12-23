@@ -24,7 +24,7 @@ npm run dev
 
 Open `http://127.0.0.1:3000/appearance-mini`. The server-side web proxy uses `http://127.0.0.1:8098` by default. Set `APPEARANCE_MINI_API` in the web server environment when using a different loopback port. Both services are for a single local operator. Stop them with Ctrl+C.
 
-1. In **Ingestion**, stage an MP4. Supply a camera, recorded start and zone for testing On-demand. Start ingestion and wait for **Completed**.
+1. In **Ingestion**, select one or more MP4 files. Set a camera, time zone and each file's recorded start to test on-demand search. Stage the files, then click **Start ingestion** to queue them. The worker processes one recording at a time in selection order.
 2. In **Indexed search**, use the known object's description, then open the result and download its displayed crop. Use **Match a photo** to reupload it and compare the top result. Inspect Timeline, Vector map, and the recording preview.
 3. In **On-demand search**, select the same camera and interval. The job reranks the compatible stored appearances against the new text. Stage further recordings to exercise a search that includes footage requiring analysis.
 

@@ -2,7 +2,7 @@
 from datetime import timedelta
 import math
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pgvector import HalfVector
 
@@ -66,17 +66,41 @@ class Library:
             raise
 
     def start(self, recording_id, signature):
+        return self.start_many([recording_id], signature)[0]
+
+    def start_many(self, recording_ids: list[UUID], signature: str):
+        """Queue staged recordings together in their submitted order."""
         self.pipeline.require_available()
+        ids = list(dict.fromkeys(recording_ids))
         with self.db.connect() as conn, conn.transaction():
-            if conn.execute("SELECT id FROM recording WHERE id=%s FOR UPDATE", (recording_id,)).fetchone() is None:
-                raise NotFound("Stage this recording before starting ingestion.")
-            row = conn.execute("SELECT * FROM import_job WHERE recording_id=%s", (recording_id,)).fetchone()
-            if row is not None:
-                return row
-            return conn.execute("""
-                INSERT INTO import_job (run_id,recording_id,state,processing_signature)
-                VALUES (%s,%s,'queued',%s) RETURNING *
-            """, (uuid4(), recording_id, signature)).fetchone()
+            # Lock in a consistent order when two requests contain the same files.
+            staged = conn.execute("""
+                SELECT id FROM recording WHERE id=ANY(%s) ORDER BY id FOR UPDATE
+            """, (ids,)).fetchall()
+            if len(staged) != len(ids):
+                raise NotFound("Stage every recording before starting ingestion.")
+            existing = conn.execute("""
+                SELECT * FROM import_job WHERE recording_id=ANY(%s)
+            """, (ids,)).fetchall()
+            jobs = {row["recording_id"]: row for row in existing}
+            previous = None
+            for recording_id in ids:
+                if recording_id in jobs:
+                    continue
+                # now() is constant within a transaction. Distinct times keep
+                # the existing worker's FIFO ordering for files in this batch.
+                job = conn.execute("""
+                    WITH admission AS (
+                        SELECT greatest(clock_timestamp(), %s::timestamptz + interval '1 microsecond') AS at
+                    )
+                    INSERT INTO import_job
+                        (run_id, recording_id, state, processing_signature, created_at, updated_at)
+                    SELECT %s, %s, 'queued', %s, at, at FROM admission
+                    RETURNING *
+                """, (previous, uuid4(), recording_id, signature)).fetchone()
+                jobs[recording_id] = job
+                previous = job["created_at"]
+            return [jobs[recording_id] for recording_id in ids]
 
     def status(self):
         with self.db.connect() as conn:

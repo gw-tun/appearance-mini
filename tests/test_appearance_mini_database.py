@@ -463,3 +463,84 @@ def test_A19_stop_after_index_keeps_ready_crops_and_resumes(database, tmp_path):
     finally:
         release.set()
         worker.close()
+
+
+def test_batch_admission_is_atomic_and_worker_processes_one_file_at_a_time(database, tmp_path):
+    from threading import Event
+
+    from fastapi.testclient import TestClient
+
+    from src.appearance_mini.api import create_app
+    from src.appearance_mini.pipeline import Capture
+    from src.appearance_mini.worker import Worker
+
+    first_started = Event()
+    allow_first_to_finish = Event()
+    calls = []
+    media = tmp_path.resolve()
+
+    class ControlledCapture:
+        root = media
+
+        @staticmethod
+        def require_available():
+            pass
+
+        @staticmethod
+        def capture(source, _run, duration, _stop, _progress):
+            calls.append(source.name)
+            if source.name == "first.mp4":
+                first_started.set()
+                assert allow_first_to_finish.wait(10)
+                raise SearchError("First recording failed.")
+            return Capture({}, {}, {}, 0, duration)
+
+    ids = sorted((uuid4(), uuid4()), reverse=True)
+    with database.connect() as conn:
+        for recording_id, filename in zip(ids, ("first.mp4", "second.mp4"), strict=True):
+            conn.execute("""
+                INSERT INTO recording(id,camera_key,name,media_path,duration_seconds)
+                VALUES (%s,'A',%s,%s,10)
+            """, (recording_id, filename, filename))
+
+    model = TestEncoder()
+    library = Library(database, media, ControlledCapture(), model, window=2, upload_limit=1024)
+    indexed = IndexedSearch(database, model, 86400, 1_000_000)
+    worker = Worker(database, library, None)
+    app = create_app(database, library, indexed, None, worker, "batch-fixture", media / "playback")
+
+    # The database fixture already initialized and locked the schema.
+    client = TestClient(app)
+    worker.start()
+    try:
+        def queue(*recording_ids):
+            return client.post("/ingestion/runs", json={
+                "inputs": [{"upload_id": str(recording_id)} for recording_id in recording_ids],
+            })
+
+        assert queue(ids[0], uuid4()).status_code == 404
+        assert client.get("/ingestion").json()["runs"] == []
+
+        response = queue(*ids)
+        assert response.status_code == 202
+        runs = response.json()["runs"]
+        assert [row["recording_id"] for row in runs] == [str(recording_id) for recording_id in ids]
+        assert first_started.wait(10)
+        states = {row["name"]: row["state"] for row in client.get("/ingestion").json()["runs"]}
+        assert states == {"first.mp4": "indexing", "second.mp4": "queued"}
+        assert calls == ["first.mp4"]
+
+        repeated = queue(*ids, ids[0])
+        assert [row["run_id"] for row in repeated.json()["runs"]] == [row["run_id"] for row in runs]
+        assert queue(ids[0]).json()["run_id"] == runs[0]["run_id"]
+
+        allow_first_to_finish.set()
+        results = _wait_until(lambda: client.get("/ingestion").json()["runs"], lambda rows: all(
+            row["state"] in {"failed", "completed"} for row in rows
+        ))
+        assert {row["name"]: row["state"] for row in results} == {"first.mp4": "failed", "second.mp4": "completed"}
+        assert calls == ["first.mp4", "second.mp4"]
+    finally:
+        allow_first_to_finish.set()
+        worker.close()
+        client.close()
