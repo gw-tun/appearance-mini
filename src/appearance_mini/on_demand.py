@@ -145,8 +145,10 @@ class OnDemand:
         bounds = (part.recording["id"], part.start, part.end)
         if part.donor:
             rows = conn.execute("""
-                SELECT * FROM on_demand_observations WHERE recording_id=%s AND recorded_at>=%s AND recorded_at<%s
-                    AND job_id=%s AND state='ready' AND model_id=%s
+                SELECT DISTINCT ON (run_id,track_key) * FROM on_demand_observations
+                WHERE recording_id=%s AND recorded_at>=%s AND recorded_at<%s
+                  AND job_id=%s AND state='ready' AND model_id=%s
+                ORDER BY run_id,track_key,version DESC
             """, (*bounds, part.donor, job["model_id"])).fetchall()
         else:
             rows = conn.execute("""
@@ -169,19 +171,83 @@ class OnDemand:
         recording = part.recording
         origin = recording["recorded_start"]
         bounds = ((part.start - origin).total_seconds(), (part.end - origin).total_seconds())
+        if not conn.execute(
+            "UPDATE on_demand_jobs SET progress=progress || %s WHERE id=%s AND NOT stop_requested",
+            (Jsonb({"capture_run": str(run)}), job["id"]),
+        ).rowcount:
+            raise IngestionCancelled("Processing was stopped.")
         capture = library.pipeline.capture(
             safe_path(library.media, recording["media_path"]), run, recording["duration_seconds"], stop,
             lambda at: conn.execute("""
                 UPDATE on_demand_jobs SET progress=progress || %s,updated_at=now(),revision=revision+1 WHERE id=%s
             """, (Jsonb({"media_seconds": at, "recording": recording["name"]}), job["id"])),
-            interval=bounds)
+            interval=bounds, on_crops=lambda crops: self.stage_crops(conn, job, part, run, crops))
+        check_stop(stop)
+        conn.execute("UPDATE on_demand_jobs SET state='draining',revision=revision+1 WHERE id=%s", (job["id"],))
+
+        while True:
+            self._embed_observations(conn, job, run, query, stop)
+            check_stop(stop)
+            with conn.transaction():
+                self._lock_capture(conn, job["id"], run)
+                totals = conn.execute("""
+                    SELECT count(DISTINCT track_key) FILTER (WHERE state='ready') AS ready,
+                           count(*) FILTER (WHERE state='pending') AS pending,
+                           count(*) FILTER (WHERE state='failed') AS failed
+                    FROM on_demand_observations WHERE job_id=%s AND run_id=%s
+                """, (job["id"], run)).fetchone()
+                if totals["pending"]:
+                    continue
+                if totals["failed"]:
+                    raise SearchError("Some Appearance crops failed. Partial matches are retained.")
+                conn.execute("""
+                    INSERT INTO recording_search_coverage
+                      (id,recording_id,start_utc,end_utc,appearance_signature,appearance_job_id,appearance_count)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (recording_id,start_utc,end_utc,appearance_signature) DO NOTHING
+                """, (uuid4(), recording["id"], recorded_at(origin, capture.start), recorded_at(origin, capture.end),
+                      job["signature"], job["id"], totals["ready"]))
+                conn.execute("UPDATE on_demand_jobs SET progress=progress - 'capture_run' WHERE id=%s", (job["id"],))
+                return
+
+    @staticmethod
+    def _lock_capture(conn, job_id, run):
+        # Serialize crop replacement with the current interval's drain and
+        # coverage receipt. Work for a past interval cannot reopen it.
+        if conn.execute("""
+            SELECT id FROM on_demand_jobs WHERE id=%s AND NOT stop_requested
+              AND state IN ('processing','draining') AND progress->>'capture_run'=%s FOR UPDATE
+        """, (job_id, str(run))).fetchone() is None:
+            raise IngestionCancelled("Processing was stopped.")
+
+    def stage_crops(self, conn, job, part, run, crops):
+        """Give each candidate its own row and close superseded unfinished work."""
+        recording = part.recording
         with conn.transaction():
-            conn.execute("UPDATE on_demand_jobs SET state='draining',revision=revision+1 WHERE id=%s", (job["id"],))
-            for crop in capture.crops.values():
+            self._lock_capture(conn, job["id"], run)
+            for crop in crops:
+                track = (job["id"], recording["id"], run, crop.key)
+                if conn.execute("""
+                    SELECT 1 FROM on_demand_observations
+                    WHERE job_id=%s AND recording_id=%s AND run_id=%s AND track_key=%s AND version >= %s
+                    LIMIT 1
+                """, (*track, crop.version)).fetchone():
+                    continue
                 self._observation(conn, job, part, {
-                    "run_id": run, "track_key": crop.key, "version": crop.version, "recorded_at": recorded_at(origin, crop.at),
+                    "run_id": run, "track_key": crop.key, "version": crop.version,
+                    "recorded_at": recorded_at(recording["recorded_start"], crop.at),
                     "media_seconds": crop.at, "crop_path": crop.path, "object_class": crop.label,
                 })
+                # Keep previously published evidence playable. Pending or
+                # failed rows for older versions no longer affect the drain.
+                conn.execute("""
+                    UPDATE on_demand_observations SET state='cancelled',error=NULL
+                    WHERE job_id=%s AND recording_id=%s AND run_id=%s AND track_key=%s
+                      AND version < %s AND state IN ('pending','failed')
+                """, (*track, crop.version))
+
+    def _embed_observations(self, conn, job, run, query, stop):
+        library = self.library
         while True:
             check_stop(stop)
             rows = conn.execute("""
@@ -189,7 +255,7 @@ class OnDemand:
                 ORDER BY id LIMIT 4
             """, (job["id"], run)).fetchall()
             if not rows:
-                break
+                return
             ids, paths = [], []
             for row in rows:
                 try:
@@ -208,23 +274,13 @@ class OnDemand:
                 vectors = library.model.embed_crops(paths)
                 check_stop(stop)
                 with conn.transaction():
+                    self._lock_capture(conn, job["id"], run)
                     for row_id, vector in zip(ids, vectors, strict=True):
+                        # A superseded row keeps its ID but stops being pending.
                         conn.execute("""
                             UPDATE on_demand_observations SET state='ready',embedding=%s,score=%s
                             WHERE id=%s AND state='pending'
                         """, (vector, self._score(vector, query), row_id))
-        if conn.execute("""
-            SELECT 1 FROM on_demand_observations WHERE job_id=%s AND run_id=%s AND state='failed' LIMIT 1
-        """, (job["id"], run)).fetchone():
-            raise SearchError("Some Appearance crops failed. Partial matches are retained.")
-        check_stop(stop)
-        conn.execute("""
-            INSERT INTO recording_search_coverage
-              (id,recording_id,start_utc,end_utc,appearance_signature,appearance_job_id,appearance_count)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)
-            ON CONFLICT (recording_id,start_utc,end_utc,appearance_signature) DO NOTHING
-        """, (uuid4(), recording["id"], recorded_at(origin, capture.start), recorded_at(origin, capture.end),
-              job["signature"], job["id"], len(capture.crops)))
 
     @staticmethod
     def _score(vector, query):
@@ -254,10 +310,16 @@ class OnDemand:
                 raise NotFound("Search job was not found.")
             minimum = score_cutoff(cutoff, job["default_minimum_score"])
             job["progress"].pop("request", None)
+            job["progress"].pop("capture_run", None)
             rows = conn.execute("""
                 SELECT id,recording_id,track_key,recorded_at,media_seconds,object_class,score
-                FROM on_demand_observations WHERE job_id=%s AND state='ready'
-                    AND (%s::float8 IS NULL OR score >= %s)
+                FROM (
+                    SELECT DISTINCT ON (recording_id,run_id,track_key)
+                           id,recording_id,track_key,recorded_at,media_seconds,object_class,score
+                    FROM on_demand_observations WHERE job_id=%s AND state='ready'
+                    ORDER BY recording_id,run_id,track_key,version DESC
+                ) latest
+                WHERE (%s::float8 IS NULL OR score >= %s)
                 ORDER BY score DESC,recorded_at,id LIMIT %s OFFSET %s
             """, (job_id, minimum, minimum, limit + 1, offset)).fetchall()
             counts = conn.execute("""

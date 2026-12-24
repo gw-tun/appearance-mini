@@ -92,3 +92,48 @@ def test_managed_path_resolves_a_canonical_root_and_rejects_external_items(tmp_p
     for bad in ("../outside.jpg", "outside/other.jpg", str(root / "absolute.jpg")):
         with pytest.raises(ValueError, match="outside"):
             safe_path(root, bad)
+
+
+def test_capture_stages_each_improved_crop_before_discarding_the_old_file(tmp_path, monkeypatch):
+    import sys
+    from threading import Event
+
+    from src.appearance_mini.pipeline import CudaCapture
+    from src.config import CvCfg
+
+    boxes = iter([
+        (0.20, 0.20, 0.70, 0.70), (0.20, 0.15, 0.70, 0.75), (0.21, 0.15, 0.70, 0.75),
+    ])
+
+    class Decoder:
+        def __init__(self, _config, on_frame, *, stop_event):
+            self.on_frame = on_frame
+            self.failed = False
+            self.frames_decoded = 3
+            self.first_recorded_media = 0.0
+            self.last_recorded_media = 1.0
+            self.fps = 2
+
+        def run(self):
+            for at in (0.0, 0.5, 1.0):
+                self.on_frame(at, torch.zeros((3, 100, 100), dtype=torch.uint8), at)
+
+    monkeypatch.setitem(sys.modules, "src.decode", SimpleNamespace(StreamDecoder=Decoder))
+    capture = CudaCapture(CvCfg(track_min_hits=1, detect_fps=2), tmp_path, window=2, stride=1)
+    monkeypatch.setattr(capture, "require_available", lambda: None)
+    capture.detector = SimpleNamespace(detect=lambda *_args: [("person", 0.9, next(boxes))])
+    staged = []
+
+    def on_crops(crops):
+        for crop in crops:
+            assert (tmp_path / crop.path).is_file()
+            if staged:
+                assert (tmp_path / staged[-1].path).is_file()
+            staged.append(crop)
+
+    result = capture.capture(tmp_path / "recording.mp4", uuid4(), 1.5, Event(), lambda _at: None,
+                             on_crops=on_crops)
+    assert [(crop.version, crop.pixel_height, crop.at) for crop in staged] == [(1, 50, 0), (2, 60, 0.5)]
+    assert result.crops == {staged[1].key: staged[1]}
+    assert not (tmp_path / staged[0].path).exists()
+    assert (tmp_path / staged[1].path).is_file()

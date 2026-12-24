@@ -1,6 +1,7 @@
 """Finite CUDA capture and the shared saved-crop encoder."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import logging
@@ -76,7 +77,8 @@ class CudaCapture:
             raise Unavailable(f"The NVDEC runtime is unavailable: {exc}") from exc
 
     def capture(self, source: Path, run_id: UUID, duration: float, stop: threading.Event,
-                progress, *, interval: tuple[float, float] | None = None) -> Capture:
+                progress, *, interval: tuple[float, float] | None = None,
+                on_crops: Callable[[list[Crop]], None] | None = None) -> Capture:
         self.require_available()
         from ..decode import StreamDecoder
 
@@ -106,6 +108,7 @@ class CudaCapture:
             detections = tracker.update([Detection(cls=c, score=s, bbox=b) for c, s, b in boxes], pts)
             tracks = tracker.tracks()
             _keep_best_crops(tracks, detections, SimpleNamespace(full=full, pts=pts))
+            changed, superseded = [], []
             for track in tracks:
                 old = selected.get(track.track_id)
                 if track.best_crop is None or (old and old.pixel_height >= track.best_px):
@@ -113,11 +116,24 @@ class CudaCapture:
                 version = old.version + 1 if old else 1
                 path = directory / f"{track.track_id}-{version}.jpg"
                 Image.fromarray(track.best_crop.transpose(1, 2, 0)).save(path, format="JPEG", quality=92)
-                selected[track.track_id] = Crop(track.track_id, track.cls, track.best_px, version,
-                                                path.relative_to(self.root).as_posix(), track.best_pts,
-                                                datetime.now(UTC))
+                crop = Crop(track.track_id, track.cls, track.best_px, version,
+                            path.relative_to(self.root).as_posix(), track.best_pts, datetime.now(UTC))
+                selected[track.track_id] = crop
+                changed.append(crop)
                 if old:
-                    safe_path(self.root, old.path).unlink(missing_ok=True)
+                    superseded.append(old.path)
+            if changed and on_crops is not None:
+                try:
+                    on_crops(changed)
+                except IngestionCancelled:
+                    # A concurrent stop may reach the database before it
+                    # reaches the decoder's cooperative stop event.
+                    stop.set()
+                    raise
+            # The worker drains only after capture. These superseded files
+            # were staged during this capture and were never published.
+            for path in superseded:
+                safe_path(self.root, path).unlink(missing_ok=True)
             if interval is None:
                 keys = {det.track_id for det in detections if det.track_id}
                 for index in range(max(0, math.floor((pts - self.window) / self.stride) + 1),

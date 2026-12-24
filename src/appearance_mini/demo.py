@@ -74,7 +74,7 @@ class DemoCapture:
             run = library.start(recording["id"], signature)
             return {"recording": recording, "run": run}
 
-    def capture(self, source, run_id, duration, stop, progress, *, interval=None):
+    def capture(self, source, run_id, duration, stop, progress, *, interval=None, on_crops=None):
         import av
 
         verify_demo(source)
@@ -111,6 +111,8 @@ class DemoCapture:
                         stamp = datetime.now(UTC)
                         crops[key] = Crop(key, label, box[3] - box[1], 1,
                                           path.relative_to(self.root).as_posix(), position, stamp)
+                        if on_crops is not None:
+                            on_crops([crops[key]])
                         if interval is None:
                             window = math.floor(position / DEMO_STRIDE) * DEMO_STRIDE
                             windows.setdefault(window, set()).add(key)

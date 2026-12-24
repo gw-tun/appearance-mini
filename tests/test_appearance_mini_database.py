@@ -90,21 +90,136 @@ def seed(conn, camera, *, scope_vector=None, clip_times=(8, 11), source_start=AN
 
 
 def test_A3_stale_crop_result_cannot_publish(database, tmp_path):
+    from threading import Event
+
+    from src.appearance_mini.demo import DEMO_FILE
+    from src.appearance_mini.pipeline import Capture, Crop
+    from src.appearance_mini.worker import Worker
+
+    root = tmp_path.resolve()
+    first = Crop(7, "person", 100, 1, "first.jpg", 8, ANCHOR)
+    in_flight = Crop(7, "person", 110, 2, "second.jpg", 9, ANCHOR)
+    replacement = Crop(7, "person", 120, 3, "third.jpg", 10, ANCHOR)
+    for crop in (first, in_flight, replacement):
+        Image.new("RGB", (8, 8), "red").save(root / crop.path)
+    first_waiting, first_release = Event(), Event()
+    next_waiting, next_release = Event(), Event()
+
+    class CapturedCrops:
+        @staticmethod
+        def require_available():
+            pass
+
+        @staticmethod
+        def capture(_source, run, _duration, _stop, _progress, *, on_crops):
+            on_crops([first])
+            on_crops([in_flight])
+            on_crops([first])  # An out-of-order retry cannot move the revision back.
+            with database.connect() as conn:
+                row = conn.execute("SELECT crop_path,crop_revision FROM track_appearance WHERE run_id=%s", (run,)).fetchone()
+                assert row == {"crop_path": in_flight.path, "crop_revision": 2}
+            return Capture({7: in_flight}, {8: {7}, 10: {7}}, {8: ANCHOR, 10: ANCHOR}, 0, 12)
+
+    class BlockingModel(TestEncoder):
+        @staticmethod
+        def embed_crops(paths):
+            if paths == [root / in_flight.path]:
+                first_waiting.set()
+                assert first_release.wait(10)
+                return [vector()]
+            assert paths == [root / replacement.path]
+            next_waiting.set()
+            assert next_release.wait(10)
+            return [vector(0.0, 1.0)]
+
+    pipeline = CapturedCrops()
+    pipeline.root = root
+    model = BlockingModel()
+    library = Library(database, root, pipeline, model, window=2, upload_limit=5 * 1024**2)
+    worker = Worker(database, library, None)
+    with DEMO_FILE.open("rb") as file:
+        recording = library.stage(file, "A.mp4", "A", "2026-05-02T09:00:00", "UTC")
+    run = library.start(recording["id"], "detector")["run_id"]
     with database.connect() as conn:
-        _, run = seed(conn, "A")
-        old = conn.execute("SELECT * FROM track_appearance WHERE run_id=%s", (run,)).fetchone()
-        conn.execute("""
-            UPDATE track_appearance SET crop_revision=2,crop_path='current.jpg',
-                embedding=NULL,model_id=NULL,embedding_status='pending' WHERE run_id=%s
-        """, (run,))
-        library = Library(database, tmp_path, None, TestEncoder(), window=2, upload_limit=1024)
-        assert library._finish_crop(conn, old, vector=vector()) == 0
-        new = conn.execute("SELECT * FROM track_appearance WHERE run_id=%s", (run,)).fetchone()
-        assert new["embedding_status"] == "pending"
-        assert library._finish_crop(conn, new, vector=vector()) == 1
-        assert conn.execute(
-            "SELECT embedding_status FROM track_appearance WHERE run_id=%s", (run,),
-        ).fetchone()["embedding_status"] == "succeeded"
+        seed(conn, "B")  # Keep indexed search available while A has no ready crops.
+    indexed = IndexedSearch(database, model, 86400, 1_000_000)
+    query = IndexedQuery(attributes=["blue"], camera_key="A")
+    worker.start()
+    try:
+        assert first_waiting.wait(10), "The worker did not begin embedding revision 2."
+        crop_row = lambda conn: conn.execute(
+            "SELECT * FROM track_appearance WHERE run_id=%s AND track_key=7", (run,)).fetchone()
+        with database.connect() as conn:
+            library.stage_crops(conn, recording, run, [replacement])
+            library.stage_crops(conn, recording, run, [in_flight, replacement])
+            row = crop_row(conn)
+            assert (row["crop_revision"], row["crop_path"], row["embedding_status"]) == (3, replacement.path, "pending")
+            assert row["embedding"] is row["model_id"] is row["embedding_error"] is None
+        assert indexed.results(query)["hits"] == []
+        first_release.set()
+        assert next_waiting.wait(10), "The worker did not read the replacement revision."
+        assert indexed.results(query)["hits"] == []
+        next_release.set()
+        _wait_until(lambda: library.status()["runs"],
+                    lambda runs: any(row["run_id"] == run and row["state"] == "completed" for row in runs))
+        hit, = indexed.results(query)["hits"]
+        assert (hit["track_key"], hit["media_start"], hit["media_seconds"]) == (7, 10, 10)
+        assert hit["score"] == pytest.approx(1)
+        assert indexed.crop(hit["id"], 7) == replacement.path
+    finally:
+        first_release.set()
+        next_release.set()
+        worker.close()
+
+
+def test_interrupted_index_discards_unpublished_crops_before_redecoding(database, tmp_path):
+    from src.appearance_mini.demo import DEMO_FILE
+    from src.appearance_mini.pipeline import Capture, Crop
+    from src.appearance_mini.worker import Worker
+
+    root = tmp_path.resolve()
+    draft = Crop(7, "person", 120, 4, "discard.jpg", 8, ANCHOR)
+    current = Crop(7, "person", 100, 1, "fresh.jpg", 8, ANCHOR)
+    for crop in (draft, current):
+        Image.new("RGB", (8, 8), "red").save(root / crop.path)
+
+    class FreshCapture:
+        @staticmethod
+        def require_available():
+            pass
+
+        @staticmethod
+        def capture(_source, _run, _duration, _stop, _progress, *, on_crops):
+            on_crops([current])
+            return Capture({7: current}, {8: {7}}, {8: ANCHOR}, 0, 10)
+
+    pipeline = FreshCapture()
+    pipeline.root = root
+    model = TestEncoder()
+    model.embed_crops = lambda paths: [vector() for _ in paths]
+    library = Library(database, root, pipeline, model, window=2, upload_limit=5 * 1024**2)
+    worker = Worker(database, library, None)
+    with DEMO_FILE.open("rb") as file:
+        recording = library.stage(file, "A.mp4", "A", None, None)
+    run = library.start(recording["id"], "detector")["run_id"]
+    with database.connect() as conn:
+        conn.execute("UPDATE import_job SET state='indexing' WHERE run_id=%s", (run,))
+        library.stage_crops(conn, recording, run, [draft])
+
+    worker.start()
+    try:
+        status = lambda: library.status()["runs"][0]
+        assert status()["state"] == "interrupted"
+        library.resume(run)
+        worker.wake()
+        _wait_until(status, lambda row: row["state"] == "completed")
+        with database.connect() as conn:
+            crop = conn.execute("SELECT crop_path,crop_revision FROM track_appearance WHERE run_id=%s", (run,)).fetchone()
+        assert crop == {"crop_path": current.path, "crop_revision": 1}
+        assert (root / current.path).is_file()
+        assert not (root / draft.path).exists()
+    finally:
+        worker.close()
 
 
 def test_A12_scoped_representative_clip_and_map(database):
@@ -206,7 +321,7 @@ def test_labelled_footage_real_model_after_capture(database, tmp_path, capsys):
         def require_available():
             pass
 
-        def capture(self, source, _run_id, duration, _stop, progress):
+        def capture(self, source, _run_id, duration, _stop, progress, *, on_crops):
             selected, windows, stamps = {}, {}, {}
             with av.open(str(source)) as video:
                 stream = video.streams.video[0]
@@ -225,6 +340,7 @@ def test_labelled_footage_real_model_after_capture(database, tmp_path, capsys):
                     frame.to_image().crop(box).convert("RGB").save(self.root / jpg, quality=92)
                     stamp = datetime.now(UTC)
                     selected[key] = Crop(key, label, box[3] - box[1], 1, jpg, position, stamp)
+                    on_crops([selected[key]])
                     window = float(int(position))
                     windows[window], stamps[window] = {key}, stamp
                     progress(position)
@@ -408,6 +524,94 @@ def test_A17_cancel_uncovered_part_retains_ready_observation(database, tmp_path)
         worker.close()
 
 
+def test_on_demand_supersedes_pending_crop_while_embedding(database, tmp_path):
+    from threading import Event
+
+    from src.appearance_mini.pipeline import Capture, Crop
+    from src.appearance_mini.worker import Worker
+
+    root = tmp_path.resolve()
+    first = Crop(7, "person", 100, 1, "first.jpg", 8, ANCHOR)
+    in_flight = Crop(7, "person", 110, 2, "second.jpg", 9, ANCHOR)
+    replacement = Crop(7, "person", 120, 3, "third.jpg", 10, ANCHOR)
+    for crop in (first, in_flight, replacement):
+        Image.new("RGB", (8, 8), "blue").save(root / crop.path)
+    first_waiting, first_release = Event(), Event()
+    next_waiting, next_release = Event(), Event()
+    capture_run = None
+
+    class CapturedCrops:
+        @staticmethod
+        def require_available():
+            pass
+
+        @staticmethod
+        def capture(_source, run, _duration, _stop, _progress, *, interval, on_crops):
+            nonlocal capture_run
+            capture_run = run
+            on_crops([first])
+            on_crops([in_flight])
+            on_crops([first])
+            return Capture({7: in_flight}, {}, {}, *interval)
+
+    class BlockingModel(TestEncoder):
+        @staticmethod
+        def embed_crops(paths):
+            if paths == [root / in_flight.path]:
+                first_waiting.set()
+                assert first_release.wait(10)
+                return [vector()]
+            assert paths == [root / replacement.path]
+            next_waiting.set()
+            assert next_release.wait(10)
+            return [vector(0.0, 1.0)]
+
+    with database.connect() as conn:
+        seed(conn, "A")
+    pipeline = CapturedCrops()
+    pipeline.root = root
+    model = BlockingModel()
+    library = Library(database, root, pipeline, model, window=2, upload_limit=1024)
+    demand = OnDemand(database, library, model, None)
+    worker = Worker(database, library, demand)
+    request = SearchJobRequest(submission_id="crop-versions", channel_id="A", start_utc=ANCHOR,
+                               end_utc=ANCHOR + timedelta(seconds=12), query="blue")
+    job_id = demand.start(request, "detector")
+    worker.start()
+    try:
+        assert first_waiting.wait(10), "The worker did not begin embedding revision 2."
+        with database.connect() as conn:
+            job = conn.execute("SELECT * FROM on_demand_jobs WHERE id=%s", (job_id,)).fetchone()
+            part, = demand._plan(conn, job)
+            demand.stage_crops(conn, job, part, capture_run, [replacement, in_flight, replacement])
+            rows = conn.execute("""
+                SELECT version,state,embedding,score FROM on_demand_observations WHERE job_id=%s ORDER BY version
+            """, (job_id,)).fetchall()
+            assert [(row["version"], row["state"]) for row in rows] == [(1, "cancelled"), (2, "cancelled"), (3, "pending")]
+            assert all(row["embedding"] is row["score"] is None for row in rows)
+        first_release.set()
+        assert next_waiting.wait(10), "The worker did not embed the replacement."
+        draining = demand.snapshot(job_id, None)
+        assert draining["state"] == "draining" and draining["results"] == []
+        next_release.set()
+        finished = _wait_until(lambda: demand.snapshot(job_id, None), lambda state: state["state"] == "completed")
+        hit, = finished["results"]
+        assert (hit["track_key"], hit["media_seconds"], hit["score"]) == (7, 10, 1)
+        assert finished["counts"] == {"ready": 1, "cancelled": 2}
+        with database.connect() as conn:
+            evidence = conn.execute("""
+                SELECT version,crop_path FROM on_demand_observations WHERE id=%s
+            """, (hit["id"],)).fetchone()
+            assert evidence == {"version": 3, "crop_path": replacement.path}
+            assert conn.execute("""
+                SELECT appearance_count FROM recording_search_coverage WHERE appearance_job_id=%s
+            """, (job_id,)).fetchone()["appearance_count"] == 1
+    finally:
+        first_release.set()
+        next_release.set()
+        worker.close()
+
+
 def test_A19_stop_after_index_keeps_ready_crops_and_resumes(database, tmp_path):
     from threading import Event
 
@@ -487,7 +691,7 @@ def test_batch_admission_is_atomic_and_worker_processes_one_file_at_a_time(datab
             pass
 
         @staticmethod
-        def capture(source, _run, duration, _stop, _progress):
+        def capture(source, _run, duration, _stop, _progress, *, on_crops):
             calls.append(source.name)
             if source.name == "first.mp4":
                 first_started.set()
